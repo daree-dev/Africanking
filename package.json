@@ -13,6 +13,7 @@
     "test": "turbo test",
     "test:api": "turbo test --filter=api",
     "test:web": "turbo test --filter=web",
+    "test:ci": "turbo test --filter=api --filter=web",
     "simulate": "npx tsx scripts/simulate-testnet.ts",
     "reconcile:mints": "npx tsx scripts/reconcile-mints.ts",
     "meter:mock": "npx tsx scripts/smart-meter-mock.ts --continuous",

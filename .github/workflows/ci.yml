@@ -5,9 +5,35 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  workspace:
+    name: Workspace checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run lint --if-present
+      - run: npm run typecheck --if-present
+      - run: npm run test --if-present
+
+  contracts:
+    name: Contracts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --manifest-path apps/contracts/Cargo.toml
+
   migrations:
-    name: Database migration integration tests
+    name: Database migrations
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -15,40 +41,56 @@ jobs:
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: coop_test
+          POSTGRES_DB: migration_test
         ports:
           - 5432:5432
         options: >-
           --health-cmd "pg_isready -U postgres"
-          --health-interval 10s
+          --health-interval 5s
           --health-timeout 5s
-          --health-retries 5
+          --health-retries 10
     env:
-      DATABASE_URL: postgres://postgres:postgres@localhost:5432/coop_test
+      PGHOST: localhost
+      PGPORT: 5432
+      PGUSER: postgres
       PGPASSWORD: postgres
+      PGDATABASE: migration_test
     steps:
       - uses: actions/checkout@v4
-
+      - name: Verify required configuration
+        run: |
+          set -euo pipefail
+          : "${PGHOST:?PGHOST is required}"
+          : "${PGPORT:?PGPORT is required}"
+          : "${PGUSER:?PGUSER is required}"
+          : "${PGPASSWORD:?PGPASSWORD is required}"
+          : "${PGDATABASE:?PGDATABASE is required}"
+          test -d supabase/migrations
+          test -f supabase/tests/legacy_fixture.sql
+          test -f supabase/tests/verify_migrations.sql
       - name: Apply full migration chain (first run)
         run: |
-          for f in $(ls database/migrations/*.sql | sort); do
+          set -euo pipefail
+          for f in $(ls supabase/migrations/*.sql | sort); do
             echo "Applying $f"
-            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
+            psql -v ON_ERROR_STOP=1 -f "$f"
           done
-
-      - name: Load sanitized legacy fixture and verify backfill
+      - name: Apply full migration chain (repeat run)
         run: |
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/fixtures/legacy_sanitized.sql
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/tests/verify_backfill.sql
-
-      - name: Verify indexes, constraints, RLS enablement and policies
-        run: |
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/tests/verify_schema.sql
-
-      - name: Re-run migrations (repeat-run safety)
-        run: |
-          for f in $(ls database/migrations/*.sql | sort); do
+          set -euo pipefail
+          for f in $(ls supabase/migrations/*.sql | sort); do
             echo "Re-applying $f"
-            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
+            psql -v ON_ERROR_STOP=1 -f "$f"
           done
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/tests/verify_schema.sql
+      - name: Load sanitized legacy fixture and verify upgrade/backfill
+        run: |
+          set -euo pipefail
+          psql -v ON_ERROR_STOP=1 -f supabase/tests/legacy_fixture.sql
+          for f in $(ls supabase/migrations/*.sql | sort); do
+            psql -v ON_ERROR_STOP=1 -f "$f"
+          done
+          psql -v ON_ERROR_STOP=1 -f supabase/tests/verify_migrations.sql
+      - name: Check indexes, constraints, RLS enablement, and policies
+        run: |
+          set -euo pipefail
+          psql -v ON_ERROR_STOP=1 -f supabase/tests/verify_migrations.sql
