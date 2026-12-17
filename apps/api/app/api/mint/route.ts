@@ -7,156 +7,68 @@ import { validateBody } from "@/lib/validation/validate"
 import { mintSchema } from "@/lib/validation/schemas"
 import { safeCatchError } from "@/lib/errors/safe-error"
 import { createEvidenceReference, type EvidenceFields } from "@/lib/evidence"
+import { finalizeCertificateMint, finalizeReadingMint, getMintableKwh } from "@/lib/mint/finalize"
+import { getStellarConfigReport } from "@/server/stellar/network-config"
+import {
+  getTransactionService,
+  StellarTransactionError,
+} from "@/server/stellar/transaction-service"
 
-async function withRetry<T>(fn: () => Promise<T>, label: string): Promise<T> {
-  try {
-    return await fn()
-  } catch (err) {
-    console.warn(`[MINT] ${label} failed, retrying in 2s...`, err instanceof Error ? err.message : err)
-    await new Promise((r) => setTimeout(r, 2000))
-    return fn()
-  }
-}
+type MintOutcome =
+  | { status: "confirmed"; hash: string }
+  | { status: "pending"; hash: string }
+  | { status: "failed"; hash: string; reason: string }
+  | { status: "unavailable"; submitted: boolean; hash: string | null }
 
-async function markFailed(readingId: string, reason: string) {
-  await supabase
-    .from("readings")
-    .update({ status: "failed" })
-    .eq("id", readingId)
-  return NextResponse.json({ error: reason }, { status: 500 })
-}
-
-function getMintableKwh(reading: {
-  kwh_injected?: number | null
-  kwh_generated?: number | null
-  kwh_self_consumed?: number | null
-  kwh_net_surplus?: number | null
-}) {
-  // Issue #6 — use kwh_net_surplus when available (the canonical creditable quantity)
-  if (reading.kwh_net_surplus != null) {
-    return reading.kwh_net_surplus
-  }
-
-  if (reading.kwh_generated == null) {
-    throw new EnergyCalculationError("Reading is missing both kwh_net_surplus and kwh_generated")
-  }
-
-  const gen = reading.kwh_generated
-  const self = reading.kwh_self_consumed ?? null
-
-  // If a direct injection value exists (from bidirectional meter), use it.
-  if (reading.kwh_injected != null) {
-    // Delegate to getCreditableKwh with the net surplus from kwh_injected
-    return getCreditableKwh({
-      kwh_generated: gen,
-      kwh_self_consumed: self != null ? Math.min(self, gen) : null,
-      kwh_net_surplus: reading.kwh_injected,
-      quality: "measured",
-      surplus_is_derived: false,
-    })
-  }
-
-  if (self == null) {
-    throw new EnergyCalculationError(
-      "Reading requires kwh_self_consumed when kwh_injected and kwh_net_surplus are unavailable"
-    )
-  }
-
-  const surplus = Math.max(0, gen - self)
-  return getCreditableKwh({
-    kwh_generated: gen,
-    kwh_self_consumed: Math.min(self, gen),
-    kwh_net_surplus: surplus,
-    quality: "measured",
-    surplus_is_derived: true,
-  })
-}
-
-/**
- * Build, sign once and submit a mint.
- *
- * Preparation (getAccount / prepareTransaction) is a read-only simulation and
- * is retried with bounded backoff; if the RPC stays down we throw
- * ChainUnavailableError before anything is signed. The signed envelope is
- * only ever re-sent as-is (see submitSignedTransaction), so a retry cannot
- * mint twice.
- */
 async function mintOnChain(
   toAddress: string,
   amountKwh: number,
   minterSecret: string,
   contractAddress: string,
   onSubmitted?: (hash: string) => Promise<void>,
-  evidence?: EvidenceFields
-) {
-  const amountInStroops = BigInt(Math.round(amountKwh * 1e7))
-  const server = new StellarSdk.rpc.Server(STELLAR_CONFIG.RPC_URL)
-  const minterKeypair = StellarSdk.Keypair.fromSecret(minterSecret)
-  const minterPublic = minterKeypair.publicKey()
-  const contract = new StellarSdk.Contract(contractAddress)
-  const maxTime = Math.floor(Date.now() / 1000) + 300
+  evidence?: EvidenceFields,
+): Promise<MintOutcome> {
+  const signer = StellarSdk.Keypair.fromSecret(minterSecret)
+  const amount = BigInt(Math.round(amountKwh * 1e7))
+  const args = [
+    StellarSdk.nativeToScVal(toAddress, { type: "address" }),
+    StellarSdk.nativeToScVal(amount, { type: "i128" }),
+    StellarSdk.nativeToScVal(signer.publicKey(), { type: "address" }),
+  ]
 
-  const transaction = new StellarSdk.TransactionBuilder(minterAccount, {
-    fee: "100000",
-    networkPassphrase: NETWORK_PASSPHRASE,
-    timebounds: { minTime: 0, maxTime },
-  })
-    .addOperation(
-      evidence
-        ? contract.call(
-        "mint_energy_with_evidence",
-        StellarSdk.nativeToScVal(toAddress, { type: "address" }),
-        StellarSdk.nativeToScVal(amountInStroops, { type: "i128" }),
-        StellarSdk.nativeToScVal(minterPublic, { type: "address" }),
-        StellarSdk.nativeToScVal(evidence.cooperative_id, { type: "string" }),
-        StellarSdk.nativeToScVal(evidence.period_start, { type: "string" }),
-        StellarSdk.nativeToScVal(evidence.period_end, { type: "string" }),
-        StellarSdk.nativeToScVal(evidence.operation_id, { type: "string" }),
-        StellarSdk.nativeToScVal(Buffer.from(evidence.evidence_hash, "hex"), { type: "bytes" }),
-        StellarSdk.nativeToScVal(evidence.evidence_version, { type: "u32" }),
-        StellarSdk.nativeToScVal(evidence.evidence_ref, { type: "string" })
-          )
-        : contract.call(
-        "mint_energy",
-        StellarSdk.nativeToScVal(toAddress, { type: "address" }),
-        StellarSdk.nativeToScVal(amountInStroops, { type: "i128" }),
-        StellarSdk.nativeToScVal(minterPublic, { type: "address" })
-          )
+  const method = evidence ? "mint_energy_with_evidence" : "mint_energy"
+  if (evidence) {
+    args.push(
+      StellarSdk.nativeToScVal(evidence.cooperative_id, { type: "string" }),
+      StellarSdk.nativeToScVal(evidence.period_start, { type: "string" }),
+      StellarSdk.nativeToScVal(evidence.period_end, { type: "string" }),
+      StellarSdk.nativeToScVal(evidence.operation_id, { type: "string" }),
+      StellarSdk.nativeToScVal(Buffer.from(evidence.evidence_hash, "hex"), { type: "bytes" }),
+      StellarSdk.nativeToScVal(evidence.evidence_version, { type: "u32" }),
+      StellarSdk.nativeToScVal(evidence.evidence_ref, { type: "string" }),
     )
-    .build()
-
-  let preparedTx: StellarSdk.Transaction
-  try {
-    preparedTx = await withBackoff(async () => {
-      const minterAccount = await server.getAccount(minterPublic)
-      const maxTime = Math.floor(Date.now() / 1000) + 300
-      const transaction = new StellarSdk.TransactionBuilder(minterAccount, {
-        fee: "100000",
-        networkPassphrase: NETWORK_PASSPHRASE,
-        timebounds: { minTime: 0, maxTime },
-      })
-        .addOperation(
-          contract.call(
-            "mint_energy",
-            StellarSdk.nativeToScVal(toAddress, { type: "address" }),
-            StellarSdk.nativeToScVal(amountInStroops, { type: "i128" }),
-            StellarSdk.nativeToScVal(minterPublic, { type: "address" })
-          )
-        )
-        .build()
-      return server.prepareTransaction(transaction)
-    })
-  } catch (err) {
-    if (isTransientChainError(err)) throw new ChainUnavailableError(undefined, err)
-    throw err
   }
 
-  preparedTx.sign(minterKeypair)
-
-  return submitSignedTransaction(server as unknown as RpcWriteClient, preparedTx, {
-    onSubmitted,
-    confirmTimeoutMs: confirmTimeoutMs(),
-  })
+  try {
+    const result = await getTransactionService().invokeContract({
+      signer,
+      contractId: contractAddress,
+      method,
+      args,
+      onSubmitted,
+    })
+    return { status: "confirmed", hash: result.hash }
+  } catch (error) {
+    if (!(error instanceof StellarTransactionError)) throw error
+    if (error.code === "FAILED" && error.hash) {
+      return { status: "failed", hash: error.hash, reason: error.message }
+    }
+    if (error.submitted && error.hash) return { status: "pending", hash: error.hash }
+    if (error.code === "RPC_UNAVAILABLE" || error.code === "TRY_AGAIN_LATER") {
+      return { status: "unavailable", submitted: error.submitted, hash: error.hash }
+    }
+    throw error
+  }
 }
 
 function pendingResponse(txHash: string, extra: Record<string, unknown>) {
@@ -164,45 +76,52 @@ function pendingResponse(txHash: string, extra: Record<string, unknown>) {
     {
       status: "pending_confirmation",
       tx_hash: txHash,
-      message:
-        "Transaction submitted but not yet confirmed. It will not be resubmitted; " +
-        "use /api/mint/reconcile to check its status.",
+      message: "Transaction submitted but not yet confirmed. Use /api/mint/reconcile to check its status.",
       ...extra,
     },
-    { status: 202 }
+    { status: 202 },
   )
 }
 
-function unavailableResponse() {
+function unavailableResponse(submitted = false, hash: string | null = null) {
   return NextResponse.json(
-    { error: "Stellar network unavailable — no transaction was submitted. Safe to retry later.", submitted: false },
-    { status: 503 }
+    {
+      error: submitted
+        ? "The transaction may have been submitted; reconcile it by hash before retrying."
+        : "Stellar network unavailable — no transaction was submitted. Safe to retry later.",
+      submitted,
+      ...(hash ? { tx_hash: hash } : {}),
+    },
+    { status: 503 },
   )
 }
 
-// POST: admin — mints tokens for certificate (or legacy reading)
+async function persistSubmittedHash(
+  table: "certificates" | "readings",
+  idColumn: "id",
+  id: string,
+  hashColumn: "mint_tx_hash" | "tx_hash",
+  hash: string,
+) {
+  const { error } = await supabase.from(table).update({ [hashColumn]: hash }).eq(idColumn, id)
+  if (error) throw new Error(`Could not persist submitted transaction hash: ${error.message}`)
+}
+
 export async function POST(req: NextRequest) {
   try {
     const session = await requireAuth()
     if (!isSession(session)) return session
-    actor = session.sub
 
-    const body = await req.json()
-    const v = validateBody(mintSchema, body)
-    if (!v.success) return v.response
-
-    const readingId = v.data.reading_id
-    const certificateId = v.data.certificate_id
+    const validated = validateBody(mintSchema, await req.json())
+    if (!validated.success) return validated.response
+    const { certificate_id: certificateId, reading_id: readingId } = validated.data
 
     const minterSecret = process.env.MINTER_SECRET_KEY
     if (!minterSecret) {
-      console.error("[MINT] MINTER_SECRET_KEY not configured")
       return NextResponse.json({ error: "Server configuration error: missing minter key" }, { status: 500 })
     }
-
     const contractAddress = CONTRACTS.ENERGY_TOKEN
     if (!contractAddress) {
-      console.error("[MINT] ENERGY_TOKEN contract not configured")
       return NextResponse.json({ error: "Server configuration error: missing contract" }, { status: 500 })
     }
 
@@ -214,96 +133,61 @@ export async function POST(req: NextRequest) {
           code: "WRITES_DISABLED",
           config_fingerprint: stellarConfig.fingerprint,
         },
-        { status: 503 }
+        { status: 503 },
       )
     }
 
-    // --- Certificate flow ---
     if (certificateId) {
-      const { data: cert, error: certError } = await supabase
+      const { data: cert, error } = await supabase
         .from("certificates")
         .select("*, cooperatives(admin_stellar_address, token_contract_address)")
         .eq("id", certificateId)
         .single()
 
-      if (certError || !cert) {
-        return NextResponse.json({ error: "Certificate not found" }, { status: 404 })
-      }
-
-      // Must be admin of the certificate's cooperative
+      if (error || !cert) return NextResponse.json({ error: "Certificate not found" }, { status: 404 })
       if (!session.admin_cooperative_ids.includes(cert.cooperative_id)) {
         return NextResponse.json({ error: "Admin access required" }, { status: 403 })
       }
-
       if (cert.status !== "pending") {
         return NextResponse.json(
           { error: `Certificate status is '${cert.status}', expected 'pending'` },
-          { status: 400 }
+          { status: 400 },
         )
       }
-
       if (cert.mint_tx_hash) {
         return NextResponse.json(
-          {
-            error:
-              `This certificate already has a submitted mint transaction (${cert.mint_tx_hash}) ` +
-              `that has not been confirmed. Use /api/mint/reconcile to check it — ` +
-              `minting again may create duplicate tokens.`,
-            tx_hash: cert.mint_tx_hash,
-          },
-          { status: 409 }
+          { error: "A mint transaction is already pending reconciliation", tx_hash: cert.mint_tx_hash },
+          { status: 409 },
         )
       }
 
-      const coop = cert.cooperatives as {
-        admin_stellar_address: string
-        token_contract_address: string | null
-      }
-      // Custodial model: tokens go to minter (platform holds them)
-      const minterKeypair = StellarSdk.Keypair.fromSecret(minterSecret)
-      const mintTo = minterKeypair.publicKey()
-      const tokenContract = coop.token_contract_address || contractAddress
+      const minterAddress = StellarSdk.Keypair.fromSecret(minterSecret).publicKey()
       const evidence = createEvidenceReference({
         cooperativeId: cert.cooperative_id,
         periodStart: cert.generation_period_start,
         periodEnd: cert.generation_period_end,
-        operationId: certificateId!,
+        operationId: certificateId,
         amountKwh: cert.total_kwh,
       })
-
-      const txHash = await mintOnChain(
-        mintTo,
+      const tokenContract =
+        (cert.cooperatives as { token_contract_address: string | null }).token_contract_address ??
+        contractAddress
+      const outcome = await mintOnChain(
+        minterAddress,
         cert.total_kwh,
         minterSecret,
         tokenContract,
-        async (submittedHash) => {
-          await supabase
-            .from("certificates")
-            .update({ mint_tx_hash: submittedHash })
-            .eq("id", certificateId)
-        },
-        evidence
+        (hash) => persistSubmittedHash("certificates", "id", certificateId, "mint_tx_hash", hash),
+        evidence,
       )
-
-      await supabase
-        .from("certificates")
-        .update({
-          status: "available",
-          mint_tx_hash: txHash,
-          token_amount: cert.total_kwh,
-        })
-      } catch (err) {
-        if (err instanceof ChainUnavailableError) return unavailableResponse()
-        throw err
-      }
 
       if (outcome.status === "pending") {
         return pendingResponse(outcome.hash, { certificate_id: certificateId })
       }
-
+      if (outcome.status === "unavailable") {
+        return unavailableResponse(outcome.submitted, outcome.hash)
+      }
       if (outcome.status === "failed") {
-        // Definitive on-chain rejection: nothing was minted, so the guard hash
-        // can be cleared and the admin may try again.
         await supabase.from("certificates").update({ mint_tx_hash: null }).eq("id", certificateId)
         return NextResponse.json({ error: outcome.reason, tx_hash: outcome.hash }, { status: 502 })
       }
@@ -312,68 +196,58 @@ export async function POST(req: NextRequest) {
         certificateId,
         cooperativeId: cert.cooperative_id,
         totalKwh: cert.total_kwh,
-        mintTo,
+        mintTo: minterAddress,
         txHash: outcome.hash,
       })
-
       return NextResponse.json({
         success: true,
         tx_hash: outcome.hash,
         certificate_id: certificateId,
         amount_kwh: cert.total_kwh,
-        mint_to: mintTo,
+        mint_to: minterAddress,
       })
     }
 
-    // --- Legacy reading flow ---
-    const { data: reading, error: readingError } = await supabase
+    const { data: reading, error } = await supabase
       .from("readings")
       .select("*, prosumers(stellar_address)")
       .eq("id", readingId!)
       .single()
 
-    if (readingError || !reading) {
-      return NextResponse.json({ error: "Reading not found" }, { status: 404 })
+    if (error || !reading) return NextResponse.json({ error: "Reading not found" }, { status: 404 })
+    if (!session.admin_cooperative_ids.includes(reading.cooperative_id)) {
+      return NextResponse.json({ error: "Admin access required" }, { status: 403 })
     }
-
     if (reading.status !== "pending" && reading.status !== "verified") {
       return NextResponse.json(
         { error: `Reading status is '${reading.status}', expected 'pending' or 'verified'` },
-        { status: 400 }
+        { status: 400 },
       )
     }
-
     if (reading.tx_hash) {
       return NextResponse.json(
-        {
-          error:
-            `This reading already has a submitted mint transaction (${reading.tx_hash}) that has not been confirmed. ` +
-            `Use /api/mint/reconcile before minting again.`,
-          tx_hash: reading.tx_hash,
-        },
-        { status: 409 }
+        { error: "A mint transaction is already pending reconciliation", tx_hash: reading.tx_hash },
+        { status: 409 },
       )
     }
 
-    const prosumerAddress = reading.prosumers.stellar_address
     let kwhAmount: number
-
     try {
       kwhAmount = getMintableKwh(reading)
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "Invalid reading energy data"
-      return NextResponse.json({ error: message }, { status: 400 })
+    } catch (error) {
+      return NextResponse.json(
+        { error: error instanceof Error ? error.message : "Invalid reading energy data" },
+        { status: 400 },
+      )
     }
 
     const periodDate =
       reading.reading_date ??
-      (typeof reading.reading_timestamp === "string"
-        ? reading.reading_timestamp.slice(0, 10)
-        : null)
+      (typeof reading.reading_timestamp === "string" ? reading.reading_timestamp.slice(0, 10) : null)
     if (!periodDate) {
       return NextResponse.json(
         { error: "Reading requires reading_date or reading_timestamp for evidence period binding" },
-        { status: 400 }
+        { status: 400 },
       )
     }
     const evidence = createEvidenceReference({
@@ -383,20 +257,18 @@ export async function POST(req: NextRequest) {
       operationId: readingId!,
       amountKwh: kwhAmount,
     })
-
-    const txHash = await mintOnChain(
+    const prosumerAddress = reading.prosumers.stellar_address
+    const outcome = await mintOnChain(
       prosumerAddress,
       kwhAmount,
       minterSecret,
       contractAddress,
-      undefined,
-      evidence
+      (hash) => persistSubmittedHash("readings", "id", readingId!, "tx_hash", hash),
+      evidence,
     )
 
-    if (outcome.status === "pending") {
-      return pendingResponse(outcome.hash, { reading_id: readingId })
-    }
-
+    if (outcome.status === "pending") return pendingResponse(outcome.hash, { reading_id: readingId })
+    if (outcome.status === "unavailable") return unavailableResponse(outcome.submitted, outcome.hash)
     if (outcome.status === "failed") {
       await supabase.from("readings").update({ status: "failed" }).eq("id", readingId!)
       return NextResponse.json({ error: outcome.reason, tx_hash: outcome.hash }, { status: 502 })
@@ -409,7 +281,6 @@ export async function POST(req: NextRequest) {
       kwhAmount,
       txHash: outcome.hash,
     })
-
     return NextResponse.json({
       success: true,
       tx_hash: outcome.hash,
@@ -417,8 +288,6 @@ export async function POST(req: NextRequest) {
       prosumer_address: prosumerAddress,
     })
   } catch (error) {
-    // Unexpected errors carry no on-chain evidence: never mark records failed here.
-    console.error("[MINT ERROR]", error instanceof Error ? error.message : error)
     return safeCatchError(error)
   }
 }

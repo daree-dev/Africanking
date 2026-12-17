@@ -157,6 +157,7 @@ describe("POST /api/mint", () => {
     mockSingle.mockResolvedValueOnce({
       data: {
         id: READING_ID,
+        cooperative_id: COOP_ID,
         status: "minted",
         kwh_generated: 5,
         prosumers: { stellar_address: ADDR },

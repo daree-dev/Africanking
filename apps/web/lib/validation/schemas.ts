@@ -119,7 +119,7 @@ const meterIngestionVersion = z.enum(SUPPORTED_METER_INGESTION_VERSIONS, {
 })
 
 /** V1 reading — original fields, backward-compatible */
-const meterReadingV1 = z.object({
+const meterReadingV1Base = z.object({
   kwh_injected: z.number().positive().lt(1000).optional(),
   kwh_generated: z.number().positive().lt(1000).optional(),
   /**
@@ -134,7 +134,11 @@ const meterReadingV1 = z.object({
   power_watts: z.number().min(0).optional(),
   interval_minutes: z.number().int().positive().optional(),
   kwh_self_consumed: z.number().min(0).optional(),
-}).superRefine((d, ctx) => {
+})
+
+type MeterReadingInput = z.infer<typeof meterReadingV1Base>
+
+const validateMeterReading = (d: MeterReadingInput, ctx: z.RefinementCtx) => {
   if (d.kwh_injected == null && d.kwh_generated == null) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: "kwh_injected or kwh_generated required" })
   }
@@ -163,10 +167,12 @@ const meterReadingV1 = z.object({
       })
     }
   }
-})
+}
+
+const meterReadingV1 = meterReadingV1Base.superRefine(validateMeterReading)
 
 /** V2 reading — adds stable source identity for idempotency */
-const meterReadingV2 = meterReadingV1.extend({
+const meterReadingV2 = meterReadingV1Base.extend({
   /**
    * Stable event ID emitted by the device or HES/MDM.
    * Used as the idempotency key alongside meter_id + interval.
@@ -178,7 +184,7 @@ const meterReadingV2 = meterReadingV1.extend({
    * Stored verbatim for audit; not used in business logic.
    */
   source_metadata: z.record(z.unknown()).optional(),
-})
+}).superRefine(validateMeterReading)
 
 /** V1 bulk ingestion envelope */
 export const bulkMeterReadingsSchemaV1 = z.object({

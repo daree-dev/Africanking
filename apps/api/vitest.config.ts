@@ -9,6 +9,8 @@ export default defineConfig({
     alias: {
       "@/app": path.resolve(__dirname, "app"),
       "@/server": path.resolve(__dirname, "server"),
+      "@/lib/supabase": path.resolve(__dirname, "server/supabase.ts"),
+      "@/lib/evidence": path.resolve(__dirname, "lib/evidence.ts"),
       "@/lib": path.resolve(__dirname, "../web/lib"),
     },
   },

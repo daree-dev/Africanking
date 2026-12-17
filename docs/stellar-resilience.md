@@ -96,3 +96,18 @@ Used on the member dashboard (community stats, Horizon transactions).
   now be resolved with "Check status" (reconcile) instead of manual inspection.
 - Client caches live in `localStorage` under `chainCache:*`; clearing site
   data is safe.
+
+## API dependency clients
+
+The API uses one process-local resilience policy for Supabase, Stellar RPC,
+email delivery, and the wallet provider. Safe reads may retry bounded timeout,
+network, HTTP 429, and HTTP 5xx failures; other HTTP 4xx errors fail fast.
+Mutations such as OTP delivery and wallet creation are not retried. API calls
+have bounded timeouts and per-dependency concurrency/circuit limits, and
+`/api/health/ready` reports the known dependency states. The Stellar transaction
+service retries only reads before signing; submitted transactions retain their
+existing hash-based reconciliation behavior.
+
+Generation credits remain cooperative records assigned to cooperative members.
+These API reliability changes do not introduce an external certificate
+marketplace or claim I-REC/ESG certification.
