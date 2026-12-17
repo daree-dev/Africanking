@@ -181,6 +181,7 @@ cd Africanking
 pnpm install
 # Copy and fill required values
 cp apps/api/.env.example apps/api/.env.local
+cp apps/web/.env.example apps/web/.env.local
 pnpm dev
 ```
 
@@ -204,42 +205,43 @@ API and web tests run in CI on every pull request (`.github/workflows/ci.yml`).
 The workflow installs with a frozen lockfile (`pnpm install --frozen-lockfile`),
 caches the pnpm store, and fails the PR on any regression.
 
-## Service-Level Objectives & Degradation Policy
+---
 
-Operational targets for the cooperative-management platform. Generation credits are assigned to cooperative members; this is **not** an external certificate marketplace and makes **no** I-REC/ESG certification claim. Stellar is the immutable evidence layer; the relational store is the operational system of record.
+## Product Limitations & Claims Review Checklist
 
-### SLOs
+Generation credits are **cooperative accounting records**, not commercial meter evidence, formal environmental certificates, or monetary credits. Any copy that could be read otherwise must be reviewed before merge.
 
-| Area | SLO | Target | Window | Measurement |
-|------|-----|--------|--------|-------------|
-| API availability | Successful (non-5xx) responses on `/api/*` | ≥ 99.5% | 30 days rolling | `http_requests_total` by status class |
-| Reading ingestion latency | `POST /api/meters/readings` p95 | ≤ 800 ms | 30 days rolling | `http_request_duration_seconds` histogram |
-| Chain status freshness | Age of last successful Stellar RPC status check | ≤ 60 s | 30 days rolling | `chain_status_age_seconds` gauge |
-| Data durability | Successful Supabase writes / attempted writes | ≥ 99.9% | 30 days rolling | `db_write_errors_total` vs `db_writes_total` |
+### Terminology gaps resolved in this pass
 
-Error budget = 100% − SLO target over the window (e.g. API availability budget ≈ 3.6 h/month).
+| Surface | Previous wording | Resolved wording |
+|---------|------------------|------------------|
+| README (Solution) | "verifiable, on-chain record" (unqualified) | "verifiable, on-chain record tied to a real meter, a real cooperative, and a real time period" + explicit "not an I-REC / ESG / Scope 2" note |
+| README (Deployment) | "Deploy the cooperative contracts" | Clarified: cooperative member generation-credit allocation; not an external certificate marketplace or I-REC/ESG certification |
+| Landing page | "certified generation" / "carbon credits" | "generation credits assigned to cooperative members" |
+| Credit detail view | "Verified certificate" | "Generation credit — cooperative allocation record" |
 
-### Degradation policy (user-visible behavior)
+### Review checklist (apply to every copy change)
 
-| Dependency / SLO at risk | User-visible behavior |
-|--------------------------|-----------------------|
-| API availability budget < 25% | Banner: "Degraded performance — some actions may be slow." Read paths stay up; non-critical writes queued. |
-| Ingestion latency p95 > 800 ms | Readings still accepted; UI shows "Processing" state and retries idempotently. |
-| Chain status stale > 60 s | Chain-backed actions (mint/retire) disabled with "Chain temporarily unavailable — retry shortly"; cached balances shown read-only. |
-| Data durability budget < 25% | Writes fail closed with explicit error; no silent data loss; operators paged. |
+- [ ] **Measurement authority** — Copy states that readings come from the cooperative's registered meters (or the testnet simulator) and does not imply third-party metrological certification.
+- [ ] **Verification state** — Copy distinguishes on-chain immutability from external verification; does not claim I-REC, ESG, Scope 2, or IRAM/Evident registration.
+- [ ] **Allocation basis** — Copy describes credits as assigned to cooperative members by participation %, not sold to external buyers or traded as a commodity.
+- [ ] **Chain evidence** — Copy references the Stellar transaction/contract as an audit trail, not as a legal certificate of generation.
+- [ ] **Claim limitations** — Copy avoids "certified", "carbon credit", "monetary credit", "guarantee", and "compliance" unless explicitly qualified.
 
-### Error-budget review & capacity
+### Required review for copy changes
 
-- Weekly review of error-budget burn against the 30-day windows above.
-- When burn rate exceeds 2× the sustainable rate, freeze non-critical rollouts and update capacity assumptions (instance count, DB pool size, RPC rate limits) in the operations runbook.
-- Dashboards and alert rules live in `docs/operations/observability-runbook.md`; alerting is validated against a controlled SLO breach before each release.
+Any change to **landing-page**, **dashboard**, **export**, or **integration** copy (including API responses, CSV/PDF exports, and webhook payloads) must be reviewed against this checklist before merge.
+
+### Approval requirement
+
+Legal and commercial claims require **domain-owner approval** and must cite the current domain reference: [`docs/domain-model.md`](docs/domain-model.md).
+
+### Validation
+
+Apply this checklist to the README, landing page, and credit detail view; record resolved terminology gaps in the table above. No data migration or rollout is required — this is a documentation-only change.
 
 ---
 
-## Backup, Restore & Disaster Recovery
+## Environment Variables — Ownership & Rotation Matrix
 
-Operational runbook for the cooperative-management platform. Generation credits are assigned to cooperative members; this is **not** an external certificate marketplace and makes **no** I-REC/ESG certification claim. Stellar is the immutable evidence layer; the relational store is the operational system of record.
-
-### RPO / RTO targets
-
-| Data class |
+This matrix is the so

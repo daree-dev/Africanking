@@ -75,3 +75,162 @@ Follow-ups:
 ### Risk and rollout
 
 This is a high-risk area. Preserve existing data: never restore over production, always restore into a fresh project first. Any migration or rollout requirement must be documented in the release notes and validated by a rehearsal before it reaches production.
+
+## Incident Runbooks
+
+These runbooks cover the three operational incident classes: meter ingestion outages, chain (Stellar) delays, and data corrections that affect issued allocations. Generation credits are assigned to cooperative members; nothing here implies an external certificate marketplace or I-REC/ESG certification.
+
+### Prerequisites (all incident classes)
+
+- Access to the Supabase project (read-only by default; write access only via the approved tooling below).
+- Access to the Stellar network explorer / Horizon endpoint for the target network.
+- Membership in the `#ops-incidents` channel and the on-call rotation.
+- A clean checkout of the release tag currently deployed:
+
+```bash
+git clone <repo-url> && cd <repo>
+git checkout <release-tag>
+cp .env.example .env   # fill from the secret manager; never commit
+```
+
+### Ownership
+
+| Role | Responsibility |
+| --- | --- |
+| On-call operator | Detection, triage, safe retry, initial customer comms |
+| Cooperative admin | Approval for any action that mutates member credits or allocations |
+| Engineering lead | Escalation owner for unresolved or data-integrity incidents |
+
+### Hard rule: no manual database edits
+
+**Never** edit production rows directly (SQL console, `psql`, ad-hoc scripts) to fix ingestion, chain, or allocation state. Manual edits bypass the audit trail and chain reconciliation, and will be flagged as data corruption. All corrections must go through the audited reconciliation tooling below, which writes audit records and reconciles against Stellar. If the tooling cannot express a correction, escalate to the engineering lead — do not hand-edit.
+
+---
+
+### Incident class 1: Meter ingestion stopped
+
+**Detection**
+
+- Ingestion health check fails or no new readings for a meter beyond its expected interval.
+- Alert: `ingestion_stale` (no readings received within 2x the meter's reporting interval).
+
+**Triage**
+
+1. Confirm scope: single meter, a cooperative, or all meters.
+2. Check the ingestion worker logs and the last successful reading timestamp per meter.
+3. Verify upstream meter/gateway connectivity and credentials (do not paste secrets into tickets).
+
+**Safe retry**
+
+Dry-run first, then retry only the affected window:
+
+```bash
+# Dry-run: show what would be ingested, no writes
+npm run ingest -- --dry-run --since <ISO-timestamp> --meter <meter-id>
+
+# Safe retry after dry-run output is reviewed
+npm run ingest -- --since <ISO-timestamp> --meter <meter-id>
+```
+
+Expected outcome: dry-run lists the pending readings and exits without writing; the retry ingests them idempotently (duplicate readings are ignored) and writes audit records.
+
+**Escalation**
+
+- Single meter unresolved after retry → notify the cooperative admin.
+- Cooperative-wide or all-meter outage → escalate to the engineering lead immediately.
+
+**Customer communication**
+
+- Notify the affected cooperative that readings are delayed, the affected window, and the expected resolution. Do not estimate credit amounts until ingestion is reconciled.
+
+---
+
+### Incident class 2: Transactions pending / chain delay
+
+**Detection**
+
+- Submitted Stellar transactions remain pending beyond the expected ledger close window.
+- Alert: `chain_tx_pending` (transaction unconfirmed after N ledgers).
+
+**Triage**
+
+1. Identify the pending transaction hashes and their intended effect (credit assignment, contract invocation).
+2. Check the Stellar network status and Horizon for the transaction's current state (pending, failed, or dropped).
+3. Confirm the transaction was not already applied on-chain before retrying (avoid double-application).
+
+**Safe retry**
+
+Reconcile first, then resubmit only transactions confirmed absent on-chain:
+
+```bash
+# Dry-run reconciliation: compare local pending state against Stellar
+npm run reconcile -- --dry-run --network <testnet|mainnet>
+
+# Resubmit confirmed-absent transactions
+npm run reconcile -- --resubmit --network <testnet|mainnet>
+```
+
+Expected outcome: dry-run reports each pending tx as `applied`, `failed`, or `absent`; resubmit only acts on `absent` transactions and records audit entries.
+
+**Escalation**
+
+- Network-wide Stellar degradation → escalate to the engineering lead and monitor the Stellar status page.
+- Any transaction whose on-chain state conflicts with local state → stop and escalate; do not force-resolve.
+
+**Customer communication**
+
+- Inform affected cooperatives that credit assignments are delayed due to network conditions, and that no credits are lost — assignments will reconcile once the chain confirms.
+
+---
+
+### Incident class 3: Data correction affecting an issued allocation
+
+**Detection**
+
+- A corrected meter reading or member record is found to affect an allocation already issued to a cooperative member.
+- Reported via support ticket or discovered during reconciliation.
+
+**Triage**
+
+1. Identify the corrected reading/record and the affected allocation(s) and member(s).
+2. Determine whether the allocation was already recorded on-chain (check Stellar evidence).
+3. Document the discrepancy before any change.
+
+**Cooperative approval required**
+
+Any correction that changes an issued allocation **requires explicit cooperative admin approval** before execution. Record the approval (who, when, ticket reference) in the incident log. Do not proceed without it.
+
+**Safe correction (dry-run then apply)**
+
+```bash
+# Dry-run: show the proposed correction and affected allocations, no writes
+npm run reconcile -- --dry-run --correction <correction-id>
+
+# Apply after cooperative approval is recorded
+npm run reconcile -- --apply-correction <correction-id>
+```
+
+Expected outcome: dry-run lists the before/after allocation values and affected members; apply writes the correction, emits audit records, and reconciles the resulting state against Stellar.
+
+**Escalation**
+
+- Correction that cannot be reconciled against on-chain evidence → escalate to the engineering lead.
+- Disagreement with the cooperative on the correction → hold and escalate; never apply unilaterally.
+
+**Customer communication**
+
+- Notify the affected cooperative member(s) of the correction, the reason, and the resulting allocation change, after approval and application.
+
+---
+
+### Validation: staging rehearsal
+
+Before relying on these runbooks, rehearse at least one scenario in staging and update this document with any observed gaps:
+
+1. From a clean checkout of the release tag, run the dry-run command for the chosen scenario and confirm it makes no writes.
+2. Run the corresponding apply/retry command in staging and confirm audit records are written and state reconciles against Stellar testnet.
+3. Record the observed gaps and update the relevant runbook section.
+
+### Risk and rollout
+
+These procedures are high-risk. Preserve existing data: always dry-run before applying, never hand-edit the database, and require cooperative approval for any change to issued allocations. Any migration or rollout requirement must be documented in the release notes and validated by a staging rehearsal before production use.
