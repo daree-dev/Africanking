@@ -204,42 +204,101 @@ API and web tests run in CI on every pull request (`.github/workflows/ci.yml`).
 The workflow installs with a frozen lockfile (`pnpm install --frozen-lockfile`),
 caches the pnpm store, and fails the PR on any regression.
 
+## Contract Upgrade & Admin-Key Governance Runbook
+
+Operational runbook for the Soroban contracts (`energy_token`,
+`energy_distribution`, `community_governance`, `cooperative_factory`).
+Generation credits remain assigned to cooperative members; this runbook does
+not describe an external certificate marketplace or I-REC/ESG certification.
+
+### Operational roles
+
+| Role | Authority | Held by |
+|------|-----------|---------|
+| **Admin** | Contract `set_admin`, upgrade authorization, minter grants | Cooperative multisig (see below) |
+| **Minter** | Mint generation credits for validated meter readings | API service account, scoped per cooperative |
+| **Pauser** | Emergency pause/unpause of token transfers and distribution | Admin multisig + on-call operator |
+| **Upgrader** | `upgrade` invocation with new WASM hash | Admin multisig only |
+| **Operator** | Routine deploys, monitoring, incident response | Named on-call engineer, no standing admin key |
+
+Separation of duties: the API minter key must never be the admin key, and the
+operator role must not hold upgrade authority.
+
+### Multisig expectations
+
+- Admin authority is held by a cooperative-controlled multisig (minimum 2-of-3
+  for testnet rehearsals, 3-of-5 for production cooperatives).
+- No single person holds a quorum of admin keys.
+- Multisig signers are cooperative officers, not contractors or CI systems.
+- Every admin action (mint grant, pause, upgrade) is proposed, reviewed, and
+  signed with a recorded transaction hash in the cooperative's change log.
+
+### Key rotation
+
+1. Generate the new keypair offline; never commit or paste secrets into issues,
+   chat, or the repository.
+2. Propose the admin/minter change from the multisig and collect signatures.
+3. Execute the rotation transaction and record the hash.
+4. Verify on-chain that the old key no longer has authority
+   (`cargo test` authorization tests cover fail-closed behavior).
+5. Revoke and archive the old key material per cooperative policy.
+
+### Lost-key response
+
+1. Treat a lost admin key as a potential compromise: pause the contracts via
+   the remaining multisig signers.
+2. Rotate the admin/minter authority to a freshly generated key using the
+   surviving quorum.
+3. If quorum is lost, recovery requires a coordinated contract migration or
+   redeploy; document the incident and member impact before resuming.
+4. Never restore service by weakening authorization checks or sharing keys.
+
+### Emergency pause authority
+
+The pauser role (admin multisig plus on-call operator) may pause token transfers
+and distribution immediately on suspected key compromise, anomalous minting, or
+upgrade failure. Unpause requires admin multisig approval. Pause state is
+explicit on-chain and fail-closed: paused contracts reject state transitions.
+
+### Pre-upgrade verification
+
+Before any upgrade:
+
+1. Run `cargo test` in `apps/contracts` — authorization, invariant, invalid-input,
+   and upgrade-compatibility tests must pass.
+2. Build the WASM with `stellar contract build` and record the WASM hash and
+   size; compare against the previous release for resource/WASM-size impact.
+3. Verify event and storage compatibility: no removed or renamed storage keys,
+   no changed event schemas that break indexers.
+4. Confirm migration requirements (if any) and that existing cooperative data
+   is preserved.
+5. Obtain admin multisig approval with the proposed WASM hash recorded.
+
+### Approval and testnet rehearsal
+
+- Rehearse the upgrade on Stellar Testnet first: deploy the new WASM, invoke
+  `upgrade`, and run the authorization and distribution smoke checks.
+- Testnet keys and testnet contract addresses are for rehearsal only and must
+  never be presented as production deployment guidance.
+- Production upgrade proceeds only after a successful rehearsal and recorded
+  multisig approval.
+
+### Rollback limitations
+
+Soroban contract upgrades are not automatically reversible. Rolling back means
+installing and upgrading to the previous WASM hash, which is only safe if
+storage layout and event schemas remained compatible. If a migration mutated
+state, rollback may require a forward-fix migration. Always keep the previous
+WASM hash and a tested rollback plan before upgrading.
+
+> Never publish secrets, private keys, or seed phrases. Testnet keys are
+> rehearsal artifacts only and are not production deployment guidance.
+
 ## Service-Level Objectives & Degradation Policy
 
-Operational targets for the cooperative-management platform. Generation credits are assigned to cooperative members; this is **not** an external certificate marketplace and makes **no** I-REC/ESG certification claim. Stellar is the immutable evidence layer; the relational store is the operational system of record.
+Operational targets for the cooperative-management platform. Generation credi
 
-### SLOs
+## Handsoff notes
 
-| Area | SLO | Target | Window | Measurement |
-|------|-----|--------|--------|-------------|
-| API availability | Successful (non-5xx) responses on `/api/*` | ≥ 99.5% | 30 days rolling | `http_requests_total` by status class |
-| Reading ingestion latency | `POST /api/meters/readings` p95 | ≤ 800 ms | 30 days rolling | `http_request_duration_seconds` histogram |
-| Chain status freshness | Age of last successful Stellar RPC status check | ≤ 60 s | 30 days rolling | `chain_status_age_seconds` gauge |
-| Data durability | Successful Supabase writes / attempted writes | ≥ 99.9% | 30 days rolling | `db_write_errors_total` vs `db_writes_total` |
-
-Error budget = 100% − SLO target over the window (e.g. API availability budget ≈ 3.6 h/month).
-
-### Degradation policy (user-visible behavior)
-
-| Dependency / SLO at risk | User-visible behavior |
-|--------------------------|-----------------------|
-| API availability budget < 25% | Banner: "Degraded performance — some actions may be slow." Read paths stay up; non-critical writes queued. |
-| Ingestion latency p95 > 800 ms | Readings still accepted; UI shows "Processing" state and retries idempotently. |
-| Chain status stale > 60 s | Chain-backed actions (mint/retire) disabled with "Chain temporarily unavailable — retry shortly"; cached balances shown read-only. |
-| Data durability budget < 25% | Writes fail closed with explicit error; no silent data loss; operators paged. |
-
-### Error-budget review & capacity
-
-- Weekly review of error-budget burn against the 30-day windows above.
-- When burn rate exceeds 2× the sustainable rate, freeze non-critical rollouts and update capacity assumptions (instance count, DB pool size, RPC rate limits) in the operations runbook.
-- Dashboards and alert rules live in `docs/operations/observability-runbook.md`; alerting is validated against a controlled SLO breach before each release.
-
----
-
-## Backup, Restore & Disaster Recovery
-
-Operational runbook for the cooperative-management platform. Generation credits are assigned to cooperative members; this is **not** an external certificate marketplace and makes **no** I-REC/ESG certification claim. Stellar is the immutable evidence layer; the relational store is the operational system of record.
-
-### RPO / RTO targets
-
-| Data class |
+<!-- handsoff-issue-225 -->
+- #225: [Roadmap] [Stellar] Build a resilient Soroban transaction submission service
