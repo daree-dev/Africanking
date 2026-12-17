@@ -12,4 +12,6 @@ export default defineConfig({
       "@/lib": path.resolve(__dirname, "../web/lib"),
     },
   },
+  // Explicitly include the providers test directory
+  include: ["**/__tests__/**/*.test.ts"],
 })
