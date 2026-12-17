@@ -204,50 +204,72 @@ API and web tests run in CI on every pull request (`.github/workflows/ci.yml`).
 The workflow installs with a frozen lockfile (`pnpm install --frozen-lockfile`),
 caches the pnpm store, and fails the PR on any regression.
 
+## Environments & Promotion Gates
+
+BeEnergy runs three isolated environments. Each has its own variable set and
+data resources so staging can never read or write production data or contract
+IDs.
+
+| Environment | Config source | Data resources | Stellar network |
+|-------------|---------------|----------------|-----------------|
+| **local** | `apps/api/.env.local`, `apps/web/.env.local` | local Supabase / local Postgres | Stellar Testnet (dev keys) |
+| **staging** | `apps/api/.env.staging`, `apps/web/.env.staging` | dedicated staging Supabase project + staging bucket | Stellar Testnet (staging keys) |
+| **production** | Vercel project env (production scope) | production Supabase project + production bucket | Stellar Mainnet (release keys) |
+
+Required variables per environment (see `apps/web/.env.example` and
+`apps/api/.env.example` for the full list):
+
+- `NEXT_PUBLIC_STELLAR_NETWORK` — `testnet` for local/staging, `mainnet` for production
+- `NEXT_PUBLIC_ENERGY_TOKEN_CONTRACT_ID`, `NEXT_PUBLIC_ENERGY_DISTRIBUTION_CONTRACT_ID`, `NEXT_PUBLIC_COMMUNITY_GOVERNANCE_CONTRACT_ID` — must match the environment's contract manifest
+- `NEXT_PUBLIC_SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` — must point at the environment's own Supabase project
+- `JWT_SECRET` — unique per environment; never shared between staging and production
+
+### Promotion gates
+
+A change may only be promoted from staging to production after **all** of the
+following pass on the exact commit being promoted:
+
+1. **Build** — `pnpm build` succeeds for `apps/api` and `apps/web`.
+2. **Tests** — `pnpm test` (API + web) and `cargo test` (contracts) pass.
+3. **Migrations** — pending Supabase migrations are applied and verified on the
+   staging project; no destructive migration is promoted without a documented
+   backup and rollback plan.
+4. **Contract manifest** — the deployed contract IDs recorded in the staging
+   manifest match the IDs configured in the staging environment, and the
+   manifest is committed alongside the release.
+
+Production configuration or contract IDs must not be changed until a staging
+rehearsal has succeeded and an explicit approval has been recorded on the
+release PR.
+
+### Staging rehearsal
+
+1. Deploy the release commit to staging.
+2. Confirm `NEXT_PUBLIC_STELLAR_NETWORK` and the three contract IDs in the
+   running staging app match the committed manifest.
+3. Run the smoke path: register a cooperative, add a meter, post a reading,
+   and verify the generation credit is visible on-chain on the staging network.
+4. Record the deployed commit SHA, manifest hash, and smoke-test evidence on
+   the release PR.
+
+### Approval, rollback, and post-deployment verification
+
+- **Approval:** a release requires sign-off from a maintainer on the release
+  PR after the staging rehearsal evidence is attached. Production promotion is
+  a separate, explicit step.
+- **Rollback:** redeploy the previous known-good commit and restore the
+  previous environment variable set. Contract IDs are immutable once deployed;
+  if a contract change must be reverted, deploy a new contract version and
+  update the manifest rather than mutating existing IDs.
+- **Forward recovery:** if a migration has already been applied, ship a
+  forward migration that restores compatibility instead of rolling back data.
+- **Post-deployment verification:** after production deploy, confirm
+  `/api/health` reports the expected commit and manifest, verify the configured
+  network and contract IDs match the release manifest, and run the smoke path
+  against production with a read-only check.
+
 ## Service-Level Objectives & Degradation Policy
 
-Operational targets for the cooperative-management platform. Generation credits are assigned to cooperative members; this is **not** an external certificate marketplace and makes **no** I-REC/ESG certification claim. Stellar is the immutable evidence layer; the relational store is the operational system of record.
+Operational targets for the cooperative-management platform. Generation credi
 
-### SLOs
-
-| Area | SLO | Target | Window | Measurement |
-|------|-----|--------|--------|-------------|
-| API availability | Successful (non-5xx) responses on `/api/*` | ≥ 99.5% | 30 days rolling | `http_requests_total` by status class |
-| Reading ingestion latency | `POST /api/meters/readings` p95 | ≤ 800 ms | 30 days rolling | `http_request_duration_seconds` histogram |
-| Chain status freshness | Age of last successful Stellar RPC status check | ≤ 60 s | 30 days rolling | `chain_status_age_seconds` gauge |
-| Data durability | Successful Supabase writes / attempted writes | ≥ 99.9% | 30 days rolling | `db_write_errors_total` vs `db_writes_total` |
-
-Error budget = 100% − SLO target over the window (e.g. API availability budget ≈ 3.6 h/month).
-
-### Degradation policy (user-visible behavior)
-
-| Dependency / SLO at risk | User-visible behavior |
-|--------------------------|-----------------------|
-| API availability budget < 25% | Banner: "Degraded performance — some actions may be slow." Read paths stay up; non-critical writes queued. |
-| Ingestion latency p95 > 800 ms | Readings still accepted; UI shows "Processing" state and retries idempotently. |
-| Chain status stale > 60 s | Chain-backed actions (mint/retire) disabled with "Chain temporarily unavailable — retry shortly"; cached balances shown read-only. |
-| Data durability budget < 25% | Writes fail closed with explicit error; no silent data loss; operators paged. |
-
-### Error-budget review & capacity
-
-- Weekly review of error-budget burn against the 30-day windows above.
-- When burn rate exceeds 2× the sustainable rate, freeze non-critical rollouts and update capacity assumptions (instance count, DB pool size, RPC rate limits) in the operations runbook.
-- Dashboards and alert rules live in `docs/operations/observability-runbook.md`; alerting is validated against a controlled SLO breach before each release.
-
----
-
-## Backup, Restore & Disaster Recovery
-
-Operational runbook for the cooperative-management platform. Generation credits are assigned to cooperative members; this is **not** an external certificate marketplace and makes **no** I-REC/ESG certification claim. Stellar is the immutable evidence layer; the relational store is the operational system of record.
-
-### RPO / RTO targets
-
-| Data class |
-
-## Handsoff notes
-
-<!-- handsoff-issue-270 -->
-- #270: [Roadmap] [CI] Add contract/API integration tests on a local or isolated network
-
-<!-- handsoff-issue-272 -->
-- #272: [Roadmap] [CI] Add accessibility and visual regression checks for critical flows
+/* … truncated 2789 chars — edit only what you need near the top … */
