@@ -85,6 +85,131 @@ Connect wallet → Server issues challenge → User signs with private key
 
 Both methods issue the same JWT and give full platform access.
 
+#### API Authentication, Authorization & Error Semantics
+
+API consumers authenticate with the JWT issued by either login flow. Send it as
+`Authorization: Bearer <token>` on every protected request.
+
+**Login flows**
+
+- **Email + OTP:** `POST /api/auth/otp/request` sends a one-time code; `POST /api/auth/otp/verify` exchanges it for a JWT.
+- **Stellar wallet:** `POST /api/auth/wallet/challenge` returns a nonce; the client signs it with Freighter/xBull/Lobstr and submits the signature to `POST /api/auth/wallet/verify` to receive a JWT.
+
+**Session expiration & revocation**
+
+- JWTs are short-lived (see `JWT_EXPIRES_IN` in `apps/api/.env.example`); clients should refresh by re-running the login flow before expiry.
+- Logging out (`POST /api/auth/logout`) revokes the session server-side; revoked or expired tokens return `401` and must not be retried with the same token.
+- Wallet challenges are single-use and expire after a short window; re-request a challenge if verification fails with `CHALLENGE_EXPIRED`.
+
+**Role / action matrix**
+
+| Action | `member` | `coop_admin` | `platform_admin` |
+|--------|:--------:|:------------:|:----------------:|
+| View own credits & readings | ✅ | ✅ | ✅ |
+| Submit meter readings | ✅ | ✅ | ✅ |
+| Manage cooperative members | ❌ | ✅ | ✅ |
+| Register / manage meters | ❌ | ✅ | ✅ |
+| Mint / distribute generation credits | ❌ | ✅ | ✅ |
+| Manage cooperatives & platform config | ❌ | ❌ | ✅ |
+
+Roles are scoped to the caller's cooperative; cross-tenant access is denied with `403`.
+
+**Common error responses**
+
+All errors return JSON with a stable `code` and a human-readable `message`:
+
+```json
+{ "error": { "code": "UNAUTHORIZED", "message": "Missing or invalid bearer token" } }
+```
+
+| HTTP | `code` | Meaning / recovery |
+|------|--------|--------------------|
+| 400 | `VALIDATION_ERROR` | Malformed payload — fix fields and retry |
+| 401 | `UNAUTHORIZED` | Missing/expired/revoked token — re-authenticate |
+| 401 | `CHALLENGE_EXPIRED` | Wallet nonce expired — request a new challenge |
+| 403 | `FORBIDDEN` | Role lacks permission or wrong tenant — check the matrix above |
+| 404 | `NOT_FOUND` | Resource does not exist in your cooperative |
+| 409 | `CONFLICT` | Duplicate or state conflict — reconcile before retrying |
+| 429 | `RATE_LIMITED` | Too many requests — back off and retry |
+| 500 | `INTERNAL_ERROR` | Server fault — retry with backoff; report if persistent |
+
+**Configuration: public vs. server-only**
+
+- **Public client config** (safe to expose in the browser, prefix `NEXT_PUBLIC_`): `NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_STELLAR_NETWORK`, `NEXT_PUBLIC_*_CONTRACT_ID`.
+- **Server-only secrets** (never commit or ship to the client): `SUPABASE_SERVICE_ROLE_KEY`, `JWT_SECRET`, `OTP_*` provider keys, and any signing keys. Keep these in `apps/api/.env.local` only.
+
+See [`apps/api/.env.example`](apps/api/.env.example) and [`apps/web/.env.example`](apps/web/.env.example) for the full list, and the OpenAPI spec for request/response schemas.
+
+---
+
+## Contributing
+
+Thanks for helping improve BeEnergy. This guide covers the branch policy, commit and PR expectations, focused test commands, and how to claim work without duplicating effort. For local setup, see [`docs/local-development.md`](docs/local-development.md).
+
+### Prerequisites
+
+- Node.js 20+ and npm (or pnpm, matching the lockfile in the repo)
+- Rust toolchain with the `wasm32-unknown-unknown` target and `stellar` CLI (for contracts)
+- A clean checkout of the repository
+
+Verify your checkout from scratch:
+
+```bash
+git clone <repo-url> && cd <repo>
+git checkout main && git pull --ff-only
+npm install
+```
+
+### Base branch and branch naming
+
+- **Base branch:** `main` is the repository default branch and the base for all pull requests. Branch from an up-to-date `main`.
+- **Branch policy:** see [`branch-policy.yml`](branch-policy.yml) for the authoritative rules. If this guide and `branch-policy.yml` ever disagree, `branch-policy.yml` wins — please open an issue so we can fix the docs.
+- **Branch naming:** `<type>/<issue-number>-<short-slug>`, e.g. `feat/281-contributor-guide`, `fix/142-meter-reading-validation`, `docs/281-contributor-guide`. Allowed types: `feat`, `fix`, `docs`, `chore`, `test`, `refactor`.
+
+```bash
+git checkout main && git pull --ff-only
+git checkout -b docs/281-contributor-guide
+```
+
+### Commit expectations
+
+- Use [Conventional Commits](https://www.conventionalcommits.org/): `type(scope): summary` (e.g. `docs(readme): add contributor workflow`).
+- Keep commits focused and reviewable; avoid mixing unrelated refactors with a fix.
+- Reference the issue in the commit body or PR description (`Refs #281`).
+- Never commit secrets or `.env.local` files.
+
+### Pull request review requirements
+
+- Open PRs against `main` and link the issue (`Closes #<n>`).
+- Fill in the PR template: what changed, why, and the exact validation commands you ran with their results.
+- Keep the diff scoped to the issue; call out any migration, deployment, or recovery steps.
+- At least one maintainer review and approval is required before merge; CI checks must be green.
+- Do not claim production readiness based only on local happy-path testing.
+
+### Focused test commands
+
+Run only what your change touches, plus the relevant integration coverage. Expected outcome: all listed commands exit `0` with no failing tests.
+
+| Area | Command | Notes |
+|------|---------|-------|
+| Web | `npm run test --workspace apps/web` | Component/unit tests for the Next.js app |
+| API | `npm run test --workspace apps/api` | Route, service, and auth unit tests |
+| Contracts | `cargo test --manifest-path contracts/Cargo.toml` | Soroban contract unit tests |
+| Integration | `npm run test:integration` | End-to-end API + contract flows against local/testnet config |
+
+If a workspace script name differs in your checkout, check the root `package.json` scripts and use the closest equivalent; report any mismatch in your PR.
+
+### Claiming an issue and reporting blockers
+
+1. **Claim before you start:** comment on the issue that you intend to work on it and wait for a maintainer to assign it (or confirm no one else is assigned). Do not open a PR for an issue already assigned to someone else.
+2. **Check for existing work:** search open PRs and branches referencing the issue number before branching, to avoid duplicate effort.
+3. **Report blockers early:** if you are blocked (missing access, unclear requirements, failing environment), comment on the issue with what you tried and the exact error. If you must pause, say so on the issue so the assignment can be released.
+4. **Keep the issue updated:** link your draft PR as soon as it is open so others can see progress.
+
+### Product scope reminder
+
+BeEnergy generation credits are assigned to cooperative members and back their billing adjustments. They are **not** an external certificate marketplace and **not** an I-REC/ESG certification claim. Keep contributions aligned with this cooperative-credit model.
+
 ---
 
 ## Stellar Integration
@@ -125,121 +250,8 @@ Built with **OpenZeppelin Stellar Contracts v0.5.1** + **Soroban SDK 23.1.0** �
 ## Tech Stack
 
 | Layer | Technology |
-|-------|-----------|
-| Blockchain | Stellar Testnet (Soroban smart contracts) |
-| Smart Contracts | Rust + OpenZeppelin Stellar v0.5.1 |
-| Token Standard | SEP-41 fungible token |
-| Frontend | Next.js 16 + React 19 + TypeScript |
-| Styling | Tailwind CSS v4 + shadcn/ui |
-| Auth | JWT + Stellar wallet signature challenge |
-| Wallet Support | Freighter, xBull, Lobstr (via Stellar Wallets Kit) |
-| Backend | Standalone Next.js API service + Supabase |
-| Deployment | Vercel |
-| Monorepo | Turborepo + pnpm |
-
----
-
-## Monorepo Structure
-
-```
-Africanking/
-├── apps/
-│   ├── contracts/           # Soroban smart contracts (Rust)
-│   │   ├── energy_token/         # SEP-41 generation credit token
-│   │   ├── energy_distribution/  # Member allocation logic
-│   │   ├── community_governance/ # Cooperative proposals (voting WIP)
-│   │   └── cooperative_factory/  # Factory for per-coop deployments (implemented, not deployed)
-│   ├── api/                 # Standalone Next.js API service (port 3001)
-│   └── web/                 # Next.js dashboard (port 3000)
-│       ├── app/             # App Router pages
-│       ├── components/      # UI components
-│       └── lib/             # Auth, wallet, Stellar utils
-├── packages/
-│   └── stellar/             # Shared wallet & config utilities
-├── scripts/
-│   ├── generate-manifest.ts # Build provenance manifest
-│   ├── smart-meter-mock.ts  # Meter simulator (testnet)
-│   └── simulate-testnet.ts  # Testnet simulation (legacy)
-├── docs/
-│   ├── domain-model.md          # Legal/regulatory model for Argentina GD
-│   ├── architecture-map.md      # Service boundaries, routes, responsibility map
-│   └── releases/
-│       ├── api-rollout-policy.md    # Expand-migrate-contract, deprecation policy
-│       └── build-provenance.md      # Release manifest and /api/health
-└── tooling/
-```
-
-For a detailed service map, routes, and data ownership, see [`docs/architecture-map.md`](docs/architecture-map.md).
-
----
-
-## Quick Start
-
-```bash
-git clone https://github.com/daree-dev/Africanking.git
-cd Africanking
-pnpm install
-# Copy and fill required values
-cp apps/api/.env.example apps/api/.env.local
-pnpm dev
-```
-
-Frontend: `http://localhost:3000`  
-API: `http://localhost:3001`
-
-**Build and test contracts:**
-```bash
-cd apps/contracts
-stellar contract build
-cargo test
-```
-
-**Deploy the cooperative contracts to Testnet:** see
-[`apps/contracts/DEPLOYMENT.md`](apps/contracts/DEPLOYMENT.md) for secure key
-setup, dry-run previews, deployment, and generated manifests. The deployment
-flow supports cooperative member generation-credit allocation; it is not an
-external certificate marketplace or I-REC/ESG certification.
-
-API and web tests run in CI on every pull request (`.github/workflows/ci.yml`).
-The workflow installs with a frozen lockfile (`pnpm install --frozen-lockfile`),
-caches the pnpm store, and fails the PR on any regression.
-
-## Service-Level Objectives & Degradation Policy
-
-Operational targets for the cooperative-management platform. Generation credits are assigned to cooperative members; this is **not** an external certificate marketplace and makes **no** I-REC/ESG certification claim. Stellar is the immutable evidence layer; the relational store is the operational system of record.
-
-### SLOs
-
-| Area | SLO | Target | Window | Measurement |
-|------|-----|--------|--------|-------------|
-| API availability | Successful (non-5xx) responses on `/api/*` | ≥ 99.5% | 30 days rolling | `http_requests_total` by status class |
-| Reading ingestion latency | `POST /api/meters/readings` p95 | ≤ 800 ms | 30 days rolling | `http_request_duration_seconds` histogram |
-| Chain status freshness | Age of last successful Stellar RPC status check | ≤ 60 s | 30 days rolling | `chain_status_age_seconds` gauge |
-| Data durability | Successful Supabase writes / attempted writes | ≥ 99.9% | 30 days rolling | `db_write_errors_total` vs `db_writes_total` |
-
-Error budget = 100% − SLO target over the window (e.g. API availability budget ≈ 3.6 h/month).
-
-### Degradation policy (user-visible behavior)
-
-| Dependency / SLO at risk | User-visible behavior |
-|--------------------------|-----------------------|
-| API availability budget < 25% | Banner: "Degraded performance — some actions may be slow." Read paths stay up; non-critical writes queued. |
-| Ingestion latency p95 > 800 ms | Readings still accepted; UI shows "Processing" state and retries idempotently. |
-| Chain status stale > 60 s | Chain-backed actions (mint/retire) disabled with "Chain temporarily unavailable — retry shortly"; cached balances shown read-only. |
-| Data durability budget < 25% | Writes fail closed with explicit error; no silent data loss; operators paged. |
-
-### Error-budget review & capacity
-
-- Weekly review of error-budget burn against the 30-day windows above.
-- When burn rate exceeds 2× the sustainable rate, freeze non-critical rollouts and update capacity assumptions (instance count, DB pool size, RPC rate limits) in the operations runbook.
-- Dashboards and alert rules live in `docs/operations/observability-runbook.md`; alerting is validated against a controlled SLO breach before each release.
-
----
-
-## Backup, Restore & Disaster Recovery
-
-Operational runbook for the cooperative-management platform. Generation credits are assigned to cooperative members; this is **not** an external certificate marketplace and makes **no** I-REC/ESG certification claim. Stellar is the immutable evidence layer; the relational store is the operational system of record.
-
-### RPO / RTO targets
-
-| Data class |
+|-------|------------|
+| Frontend | Next.js 14, TypeScript, Tailwind CSS |
+| Backend | Node.js API, Supabase (Postgres) |
+| Contracts | Rust, Soroban SDK, OpenZeppelin Stellar |
+| Chain | Stellar Testnet (SEP-41) |
