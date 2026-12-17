@@ -5,15 +5,24 @@ const BASE_URL = process.env.E2E_BASE_URL ?? `http://127.0.0.1:${PORT}`;
 
 /**
  * End-to-end test configuration for the cooperative onboarding and credit
- * review flows (issue #111).
+ * review flows (issue #271).
  *
  * The suite runs against a production build (`next build` + `next start`) and
  * uses seeded disposable data. It must never point at configured production
  * services: `E2E_BASE_URL` is only honoured when `E2E_ALLOW_REMOTE=1` is set,
  * otherwise the local production server is used.
+ *
+ * Fail closed: when running in CI the required E2E configuration must be
+ * present, otherwise the run aborts instead of silently targeting defaults.
  */
 const allowRemote = process.env.E2E_ALLOW_REMOTE === '1';
 const useRemote = allowRemote && Boolean(process.env.E2E_BASE_URL);
+
+if (process.env.CI && !useRemote && !process.env.E2E_SEED) {
+  throw new Error(
+    'E2E configuration missing: set E2E_SEED=1 for local runs or E2E_ALLOW_REMOTE=1 with E2E_BASE_URL for remote runs.',
+  );
+}
 
 export default defineConfig({
   testDir: './e2e',
