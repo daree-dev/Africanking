@@ -248,3 +248,6 @@ Operational runbook for the cooperative-management platform. Generation credits 
 
 <!-- handsoff-issue-270 -->
 - #270: [Roadmap] [CI] Add contract/API integration tests on a local or isolated network
+
+<!-- handsoff-issue-272 -->
+- #272: [Roadmap] [CI] Add accessibility and visual regression checks for critical flows
