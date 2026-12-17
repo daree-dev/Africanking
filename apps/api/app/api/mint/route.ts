@@ -26,6 +26,88 @@ async function markFailed(readingId: string, reason: string) {
   return NextResponse.json({ error: reason }, { status: 500 })
 }
 
+type MintOperationType = "reading" | "allocation" | "credit"
+
+interface MintOperationRef {
+  operationType: MintOperationType
+  operationId: string
+  cooperativeId: string
+}
+
+/**
+ * Issue #204 — every mint_log row must reference a valid logical source
+ * operation (reading, allocation or credit) that belongs to the same
+ * cooperative (tenant boundary). Returns null when the reference is invalid.
+ */
+async function resolveMintOperation(
+  operationType: MintOperationType,
+  operationId: string,
+  cooperativeId: string
+): Promise<MintOperationRef | null> {
+  const table =
+    operationType === "reading"
+      ? "readings"
+      : operationType === "allocation"
+        ? "allocations"
+        : "credits"
+
+  const { data, error } = await supabase
+    .from(table)
+    .select("id, cooperative_id")
+    .eq("id", operationId)
+    .eq("cooperative_id", cooperativeId)
+    .maybeSingle()
+
+  if (error || !data) return null
+  return { operationType, operationId, cooperativeId }
+}
+
+/**
+ * Issue #204 — failed mint attempts are preserved in a separate evidence
+ * table so confirmed mint history (mint_log) stays clean and unique.
+ */
+async function recordFailedMintAttempt(params: {
+  operationType: MintOperationType
+  operationId: string
+  cooperativeId: string
+  txHash: string | null
+  reason: string
+  actor: string | null
+}) {
+  const { error } = await supabase.from("mint_failed_attempts").insert({
+    operation_type: params.operationType,
+    operation_id: params.operationId,
+    cooperative_id: params.cooperativeId,
+    tx_hash: params.txHash,
+    reason: params.reason,
+    actor: params.actor,
+  })
+  if (error) {
+    console.error("[MINT] Failed to record failed mint attempt:", error.message)
+  }
+}
+
+/**
+ * Issue #204 — confirmed mints must have a unique transaction hash. The
+ * database enforces this with a unique constraint; this helper surfaces a
+ * clear conflict instead of a generic 500 when a duplicate is detected.
+ */
+async function assertUniqueConfirmedTxHash(txHash: string, operationId: string) {
+  const { data, error } = await supabase
+    .from("mint_log")
+    .select("id, operation_id")
+    .eq("tx_hash", txHash)
+    .maybeSingle()
+
+  if (error) {
+    console.error("[MINT] Failed to check tx_hash uniqueness:", error.message)
+    return
+  }
+  if (data && data.operation_id !== operationId) {
+    throw new Error(`Duplicate confirmed mint transaction hash: ${txHash}`)
+  }
+}
+
 function getMintableKwh(reading: {
   kwh_injected?: number | null
   kwh_generated?: number | null
@@ -263,11 +345,33 @@ export async function POST(req: NextRequest) {
       const minterKeypair = StellarSdk.Keypair.fromSecret(minterSecret)
       const mintTo = minterKeypair.publicKey()
       const tokenContract = coop.token_contract_address || contractAddress
+
+      // Issue #204 — require a valid logical source operation reference
+      // (reading/allocation/credit) within the certificate's cooperative.
+      const requestedOpType = (v.data.operation_type ?? "credit") as MintOperationType
+      const requestedOpId = v.data.operation_id ?? certificateId!
+      const operationRef = await resolveMintOperation(
+        requestedOpType,
+        requestedOpId,
+        cert.cooperative_id
+      )
+      if (!operationRef) {
+        return NextResponse.json(
+          {
+            error:
+              `Invalid source operation reference: ${requestedOpType} '${requestedOpId}' ` +
+              `was not found for this cooperative.`,
+            code: "INVALID_OPERATION_REFERENCE",
+          },
+          { status: 400 }
+        )
+      }
+
       const evidence = createEvidenceReference({
         cooperativeId: cert.cooperative_id,
         periodStart: cert.generation_period_start,
         periodEnd: cert.generation_period_end,
-        operationId: certificateId!,
+        operationId: operationRef.operationId,
         amountKwh: cert.total_kwh,
       })
 
@@ -303,10 +407,21 @@ export async function POST(req: NextRequest) {
 
       if (outcome.status === "failed") {
         // Definitive on-chain rejection: nothing was minted, so the guard hash
-        // can be cleared and the admin may try again.
+        // can be cleared and the admin may try again. Preserve the failed
+        // attempt as separate evidence (Issue #204).
+        await recordFailedMintAttempt({
+          operationType: operationRef.operationType,
+          operationId: operationRef.operationId,
+          cooperativeId: cert.cooperative_id,
+          txHash: outcome.hash,
+          reason: outcome.reason,
+          actor,
+        })
         await supabase.from("certificates").update({ mint_tx_hash: null }).eq("id", certificateId)
         return NextResponse.json({ error: outcome.reason, tx_hash: outcome.hash }, { status: 502 })
       }
+
+      await assertUniqueConfirmedTxHash(outcome.hash, operationRef.operationId)
 
       await finalizeCertificateMint({
         certificateId,
@@ -314,6 +429,8 @@ export async function POST(req: NextRequest) {
         totalKwh: cert.total_kwh,
         mintTo,
         txHash: outcome.hash,
+        operationType: operationRef.operationType,
+        operationId: operationRef.operationId,
       })
 
       return NextResponse.json({
@@ -376,11 +493,32 @@ export async function POST(req: NextRequest) {
         { status: 400 }
       )
     }
+    // Issue #204 — require a valid logical source operation reference
+    // (reading/allocation/credit) within the reading's cooperative.
+    const requestedOpType = (v.data.operation_type ?? "reading") as MintOperationType
+    const requestedOpId = v.data.operation_id ?? readingId!
+    const operationRef = await resolveMintOperation(
+      requestedOpType,
+      requestedOpId,
+      reading.cooperative_id
+    )
+    if (!operationRef) {
+      return NextResponse.json(
+        {
+          error:
+            `Invalid source operation reference: ${requestedOpType} '${requestedOpId}' ` +
+            `was not found for this cooperative.`,
+          code: "INVALID_OPERATION_REFERENCE",
+        },
+        { status: 400 }
+      )
+    }
+
     const evidence = createEvidenceReference({
       cooperativeId: reading.cooperative_id,
       periodStart: periodDate,
       periodEnd: periodDate,
-      operationId: readingId!,
+      operationId: operationRef.operationId,
       amountKwh: kwhAmount,
     })
 
@@ -398,9 +536,19 @@ export async function POST(req: NextRequest) {
     }
 
     if (outcome.status === "failed") {
+      await recordFailedMintAttempt({
+        operationType: operationRef.operationType,
+        operationId: operationRef.operationId,
+        cooperativeId: reading.cooperative_id,
+        txHash: outcome.hash,
+        reason: outcome.reason,
+        actor,
+      })
       await supabase.from("readings").update({ status: "failed" }).eq("id", readingId!)
       return NextResponse.json({ error: outcome.reason, tx_hash: outcome.hash }, { status: 502 })
     }
+
+    await assertUniqueConfirmedTxHash(outcome.hash, operationRef.operationId)
 
     await finalizeReadingMint({
       readingId: readingId!,
@@ -408,6 +556,8 @@ export async function POST(req: NextRequest) {
       prosumerAddress,
       kwhAmount,
       txHash: outcome.hash,
+      operationType: operationRef.operationType,
+      operationId: operationRef.operationId,
     })
 
     return NextResponse.json({

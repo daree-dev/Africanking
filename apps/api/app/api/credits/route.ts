@@ -126,15 +126,23 @@ export async function POST(req: NextRequest) {
     const session = await requireAdmin(cooperative_id)
     if (!isSession(session)) return session
 
-    // Fetch the reading and check provenance
+    // Fetch the reading and check provenance. Scope the lookup to the
+    // cooperative so a reading from another tenant is indistinguishable from
+    // a missing one (Issue #204: mint evidence must be tenant-scoped).
     const { data: reading, error: readingError } = await supabase
       .from("readings")
       .select("id, cooperative_id, kwh_generated, kwh_self_consumed, status, source_type, verification_state")
       .eq("id", reading_id)
-      .single()
+      .eq("cooperative_id", cooperative_id)
+      .maybeSingle()
 
-    if (readingError || !reading) {
-      return NextResponse.json({ error: "Reading not found" }, { status: 404 })
+    if (readingError) return safeDbError(readingError)
+
+    if (!reading) {
+      return NextResponse.json(
+        { error: "Reading not found for this cooperative" },
+        { status: 404 }
+      )
     }
 
     if (reading.cooperative_id !== cooperative_id) {
@@ -191,7 +199,39 @@ export async function POST(req: NextRequest) {
 
     if (insertError) return safeDbError(insertError)
 
-    return NextResponse.json(credit, { status: 201 })
+    // Issue #204: surface any mint_log rows that reference this credit but
+    // are orphaned or mismatched (e.g. missing transaction hash or a
+    // cooperative that does not match the credit). This is advisory only and
+    // never blocks credit creation.
+    let reconciliation: {
+      orphaned_mint_logs: number
+      mismatched_mint_logs: number
+    } | null = null
+
+    const { data: mintRows, error: mintError } = await supabase
+      .from("mint_log")
+      .select("id, cooperative_id, credit_id, transaction_hash, status")
+      .eq("credit_id", credit.id)
+
+    if (!mintError && mintRows) {
+      const orphaned = mintRows.filter(
+        (row) => !row.transaction_hash || row.status === "failed"
+      ).length
+      const mismatched = mintRows.filter(
+        (row) => row.cooperative_id !== cooperative_id
+      ).length
+      reconciliation = {
+        orphaned_mint_logs: orphaned,
+        mismatched_mint_logs: mismatched,
+      }
+    }
+
+    return NextResponse.json(
+      reconciliation
+        ? { ...credit, mint_reconciliation: reconciliation }
+        : credit,
+      { status: 201 }
+    )
   } catch (err) {
     return safeCatchError(err)
   }

@@ -75,6 +75,56 @@
           "amount": "125000000"
         }
       ]
+    },
+    "orphanedMint": {
+      "hash": "1111000000000000000000000000000000000000000000000000000000000007",
+      "status": "SUCCESS",
+      "ledger": 1005,
+      "latest_ledger": 1200,
+      "oldest_ledger": 900,
+      "mint_events": [
+        {
+          "contract_id": "CAUH3NUZGCNRHHVJK5S3FLXIS244GCNPC2LDZDU2SVOK66G3IGAGBBL2",
+          "to": "GCHCYTHV4JSIJNCN56EIEXZNTB6JUHYX25FTSYFOM4DDVGV7UXWOHLCW",
+          "amount": "125000000"
+        }
+      ]
+    },
+    "duplicateHash": {
+      "hash": "aaaa000000000000000000000000000000000000000000000000000000000001",
+      "status": "SUCCESS",
+      "ledger": 1000,
+      "latest_ledger": 1200,
+      "oldest_ledger": 900,
+      "mint_events": [
+        {
+          "contract_id": "CAUH3NUZGCNRHHVJK5S3FLXIS244GCNPC2LDZDU2SVOK66G3IGAGBBL2",
+          "to": "GCHCYTHV4JSIJNCN56EIEXZNTB6JUHYX25FTSYFOM4DDVGV7UXWOHLCW",
+          "amount": "125000000"
+        }
+      ]
+    },
+    "failedAttemptEvidence": {
+      "hash": "bbbb000000000000000000000000000000000000000000000000000000000002",
+      "status": "FAILED",
+      "ledger": 1001,
+      "latest_ledger": 1200,
+      "oldest_ledger": 900,
+      "mint_events": []
+    },
+    "failedAttemptWithMintEvent": {
+      "hash": "2222000000000000000000000000000000000000000000000000000000000008",
+      "status": "FAILED",
+      "ledger": 1006,
+      "latest_ledger": 1200,
+      "oldest_ledger": 900,
+      "mint_events": [
+        {
+          "contract_id": "CAUH3NUZGCNRHHVJK5S3FLXIS244GCNPC2LDZDU2SVOK66G3IGAGBBL2",
+          "to": "GCHCYTHV4JSIJNCN56EIEXZNTB6JUHYX25FTSYFOM4DDVGV7UXWOHLCW",
+          "amount": "125000000"
+        }
+      ]
     }
   }
 }

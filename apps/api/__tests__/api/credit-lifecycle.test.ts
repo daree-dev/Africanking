@@ -12,6 +12,14 @@ import {
   type CreditState,
   type LegacyCertificateState,
 } from "@/lib/domain/credit-lifecycle"
+import {
+  assertValidMintSourceReference,
+  assertUniqueTransactionHash,
+  reconcileMintEvidence,
+  MintEvidenceError,
+  type MintLogRecord,
+  type SourceOperationKind,
+} from "@/lib/domain/mint-evidence"
 
 // ── assertValidCreditTransition ───────────────────────────────
 
@@ -144,5 +152,189 @@ describe("computeAllocations", () => {
       memberShares: [{ member_id: "m1", share_percentage: 100, share_version_id: "sv1" }],
     })
     expect(allocs[0]!.state).toBe("allocated")
+  })
+})
+
+// ── Issue #204: mint evidence referential integrity ───────────
+
+describe("assertValidMintSourceReference", () => {
+  const validKinds: SourceOperationKind[] = ["reading", "allocation", "credit"]
+
+  for (const kind of validKinds) {
+    it(`accepts a mint record referencing a ${kind} operation`, () => {
+      expect(() =>
+        assertValidMintSourceReference({
+          source_operation_kind: kind,
+          source_operation_id: `${kind}-123`,
+          cooperative_id: "coop-1",
+        })
+      ).not.toThrow()
+    })
+  }
+
+  it("rejects a mint record with no source operation reference", () => {
+    expect(() =>
+      assertValidMintSourceReference({
+        source_operation_kind: "credit",
+        source_operation_id: "",
+        cooperative_id: "coop-1",
+      })
+    ).toThrow(MintEvidenceError)
+  })
+
+  it("rejects a mint record with an unknown source operation kind", () => {
+    expect(() =>
+      assertValidMintSourceReference({
+        source_operation_kind: "certificate" as SourceOperationKind,
+        source_operation_id: "cert-1",
+        cooperative_id: "coop-1",
+      })
+    ).toThrow(MintEvidenceError)
+  })
+
+  it("rejects a mint record with a missing cooperative boundary", () => {
+    expect(() =>
+      assertValidMintSourceReference({
+        source_operation_kind: "reading",
+        source_operation_id: "reading-1",
+        cooperative_id: "",
+      })
+    ).toThrow(MintEvidenceError)
+  })
+})
+
+describe("assertUniqueTransactionHash", () => {
+  const confirmed: MintLogRecord = {
+    id: "mint-1",
+    cooperative_id: "coop-1",
+    source_operation_kind: "credit",
+    source_operation_id: "cred-1",
+    transaction_hash: "abc123",
+    status: "confirmed",
+  }
+
+  it("accepts a transaction hash not present in confirmed mint history", () => {
+    expect(() => assertUniqueTransactionHash("def456", [confirmed])).not.toThrow()
+  })
+
+  it("rejects a duplicate transaction hash in confirmed mint history", () => {
+    expect(() => assertUniqueTransactionHash("abc123", [confirmed])).toThrow(MintEvidenceError)
+  })
+
+  it("allows reusing a hash that only appears in failed-attempt evidence", () => {
+    const failed: MintLogRecord = {
+      ...confirmed,
+      id: "mint-2",
+      transaction_hash: "failed789",
+      status: "failed",
+    }
+    expect(() => assertUniqueTransactionHash("failed789", [confirmed, failed])).not.toThrow()
+  })
+
+  it("scopes uniqueness checks to the tenant boundary", () => {
+    const otherTenant: MintLogRecord = { ...confirmed, cooperative_id: "coop-2" }
+    expect(() => assertUniqueTransactionHash("abc123", [otherTenant], "coop-1")).not.toThrow()
+  })
+})
+
+describe("reconcileMintEvidence", () => {
+  it("reports no issues when every confirmed mint matches its credit", () => {
+    const result = reconcileMintEvidence({
+      mints: [
+        {
+          id: "mint-1",
+          cooperative_id: "coop-1",
+          source_operation_kind: "credit",
+          source_operation_id: "cred-1",
+          transaction_hash: "tx-1",
+          status: "confirmed",
+        },
+      ],
+      credits: [{ id: "cred-1", cooperative_id: "coop-1", state: "settled" }],
+    })
+
+    expect(result.orphaned).toHaveLength(0)
+    expect(result.mismatched).toHaveLength(0)
+  })
+
+  it("flags a confirmed mint whose source operation does not exist", () => {
+    const result = reconcileMintEvidence({
+      mints: [
+        {
+          id: "mint-1",
+          cooperative_id: "coop-1",
+          source_operation_kind: "credit",
+          source_operation_id: "cred-missing",
+          transaction_hash: "tx-1",
+          status: "confirmed",
+        },
+      ],
+      credits: [],
+    })
+
+    expect(result.orphaned.map((m) => m.id)).toEqual(["mint-1"])
+  })
+
+  it("flags a confirmed mint whose credit belongs to another tenant", () => {
+    const result = reconcileMintEvidence({
+      mints: [
+        {
+          id: "mint-1",
+          cooperative_id: "coop-1",
+          source_operation_kind: "credit",
+          source_operation_id: "cred-1",
+          transaction_hash: "tx-1",
+          status: "confirmed",
+        },
+      ],
+      credits: [{ id: "cred-1", cooperative_id: "coop-2", state: "settled" }],
+    })
+
+    expect(result.mismatched.map((m) => m.id)).toEqual(["mint-1"])
+  })
+
+  it("ignores failed attempts when reconciling confirmed mint history", () => {
+    const result = reconcileMintEvidence({
+      mints: [
+        {
+          id: "mint-1",
+          cooperative_id: "coop-1",
+          source_operation_kind: "credit",
+          source_operation_id: "cred-missing",
+          transaction_hash: "tx-1",
+          status: "failed",
+        },
+      ],
+      credits: [],
+    })
+
+    expect(result.orphaned).toHaveLength(0)
+    expect(result.mismatched).toHaveLength(0)
+  })
+
+  it("flags duplicate transaction hashes across confirmed mints", () => {
+    const result = reconcileMintEvidence({
+      mints: [
+        {
+          id: "mint-1",
+          cooperative_id: "coop-1",
+          source_operation_kind: "credit",
+          source_operation_id: "cred-1",
+          transaction_hash: "tx-dup",
+          status: "confirmed",
+        },
+        {
+          id: "mint-2",
+          cooperative_id: "coop-1",
+          source_operation_kind: "credit",
+          source_operation_id: "cred-1",
+          transaction_hash: "tx-dup",
+          status: "confirmed",
+        },
+      ],
+      credits: [{ id: "cred-1", cooperative_id: "coop-1", state: "settled" }],
+    })
+
+    expect(result.duplicateHashes).toContain("tx-dup")
   })
 })

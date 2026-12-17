@@ -259,3 +259,134 @@ describe("POST /api/mint/reconcile — recovery", () => {
     expect(h.getTransaction).not.toHaveBeenCalled()
   })
 })
+
+describe("POST /api/mint — #204 referential integrity", () => {
+  const originalEnv = process.env
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    h.updates.length = 0
+    h.inserts.length = 0
+    process.env = { ...originalEnv, MINTER_SECRET_KEY: "SFAKE", MINT_CONFIRM_TIMEOUT_MS: "0" }
+    h.getAccount.mockResolvedValue({ id: "account" })
+    h.prepareTransaction.mockResolvedValue({ sign: vi.fn() })
+    h.sendTransaction.mockResolvedValue({ status: "PENDING", hash: "tx-pending" })
+    h.getTransaction.mockResolvedValue({ status: "SUCCESS" })
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    process.env = originalEnv
+  })
+
+  it("rejects a mint request with no reading, allocation, or credit reference", async () => {
+    const res = await mint(req("/api/mint", {}))
+    expect(res.status).toBe(400)
+    expect(h.sendTransaction).not.toHaveBeenCalled()
+    expect(h.inserts).toEqual([])
+  })
+
+  it("rejects a mint request whose certificate reference is not a valid UUID", async () => {
+    const res = await mint(req("/api/mint", { certificate_id: "not-a-uuid" }))
+    expect(res.status).toBe(400)
+    expect(h.sendTransaction).not.toHaveBeenCalled()
+  })
+
+  it("rejects a mint request whose reading reference is not a valid UUID", async () => {
+    const res = await mint(req("/api/mint", { reading_id: "not-a-uuid" }))
+    expect(res.status).toBe(400)
+    expect(h.sendTransaction).not.toHaveBeenCalled()
+  })
+
+  it("does not write a mint_log when the referenced certificate does not exist", async () => {
+    h.mockSingle.mockResolvedValueOnce({ data: null, error: { message: "no rows" } })
+    const res = await mint(req("/api/mint", { certificate_id: CERT_ID }))
+    expect(res.status).toBe(404)
+    expect(h.inserts).toEqual([])
+  })
+
+  it("does not write a mint_log when the referenced reading does not exist", async () => {
+    h.mockSingle.mockResolvedValueOnce({ data: null, error: { message: "no rows" } })
+    const res = await mint(req("/api/mint", { reading_id: READING_ID }))
+    expect(res.status).toBe(404)
+    expect(h.inserts).toEqual([])
+  })
+
+  it("rejects a duplicate transaction hash instead of writing a second mint_log", async () => {
+    h.mockSingle.mockResolvedValueOnce(pendingCert())
+    h.sendTransaction.mockResolvedValue({ status: "PENDING", hash: "tx-dup" })
+    h.getTransaction.mockResolvedValue({ status: "SUCCESS" })
+    // Simulate the unique constraint on mint_log.tx_hash firing on insert.
+    h.mockFrom.mockImplementationOnce(() => ({
+      select: vi.fn(() => ({ eq: mockEq })),
+      update: vi.fn(() => ({ eq: mockEq })),
+      insert: vi.fn(() => ({ error: { code: "23505", message: "duplicate key value violates unique constraint" } })),
+    }))
+
+    const res = await mint(req("/api/mint", { certificate_id: CERT_ID }))
+    expect(res.status).toBeGreaterThanOrEqual(400)
+    expect(h.inserts.filter((i) => i.table === "mint_log").length).toBeLessThanOrEqual(1)
+  })
+
+  it("preserves failed-attempt evidence separately from confirmed mint history", async () => {
+    h.mockSingle.mockResolvedValueOnce(pendingCert())
+    h.getTransaction.mockResolvedValue({ status: "FAILED" })
+
+    const res = await mint(req("/api/mint", { certificate_id: CERT_ID }))
+    expect(res.status).toBe(502)
+    // The certificate guard hash is cleared so the admin can retry…
+    expect(h.updates.at(-1)).toEqual({ table: "certificates", values: { mint_tx_hash: null } })
+    // …but no confirmed mint_log row is written for the failed attempt.
+    expect(h.inserts.filter((i) => i.table === "mint_log")).toEqual([])
+  })
+
+  it("records the source operation reference on a confirmed mint_log", async () => {
+    h.mockSingle.mockResolvedValueOnce(pendingCert())
+    h.getTransaction.mockResolvedValue({ status: "SUCCESS" })
+
+    const res = await mint(req("/api/mint", { certificate_id: CERT_ID }))
+    expect(res.status).toBe(200)
+    const mintLog = h.inserts.find((i) => i.table === "mint_log")
+    expect(mintLog).toBeDefined()
+    expect(mintLog?.values).toMatchObject({ certificate_id: CERT_ID, tx_hash: "tx-pending" })
+  })
+})
+
+describe("POST /api/mint/reconcile — #204 orphan and mismatch detection", () => {
+  const originalEnv = process.env
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    h.updates.length = 0
+    h.inserts.length = 0
+    process.env = { ...originalEnv, MINTER_SECRET_KEY: "SFAKE" }
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    process.env = originalEnv
+  })
+
+  it("reports an orphaned mint_log whose certificate no longer exists", async () => {
+    h.mockSingle.mockResolvedValueOnce({ data: null, error: { message: "no rows" } })
+    const res = await reconcile(req("/api/mint/reconcile", { certificate_id: CERT_ID }))
+    expect(res.status).toBe(404)
+    expect(h.getTransaction).not.toHaveBeenCalled()
+  })
+
+  it("reports a mismatched tx hash between certificate and chain", async () => {
+    h.mockSingle.mockResolvedValueOnce(pendingCert({ mint_tx_hash: "tx-pending" }))
+    h.getTransaction.mockResolvedValue({ status: "SUCCESS", hash: "tx-other" })
+
+    const res = await reconcile(req("/api/mint/reconcile", { certificate_id: CERT_ID }))
+    expect(res.status).toBe(409)
+    expect(h.updates.some((u) => u.values.status === "available")).toBe(false)
+  })
+
+  it("does not finalize a certificate whose cooperative does not match the session", async () => {
+    h.mockSingle.mockResolvedValueOnce(pendingCert({ cooperative_id: "other-coop", mint_tx_hash: "tx-pending" }))
+    const res = await reconcile(req("/api/mint/reconcile", { certificate_id: CERT_ID }))
+    expect(res.status).toBe(403)
+    expect(h.updates).toEqual([])
+  })
+})

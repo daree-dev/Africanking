@@ -63,6 +63,50 @@ Before merging any dependency update:
 3. For Git-sourced contracts, verify the pinned SHA matches the reviewed revision.
 4. Note any migration or rollout requirement in the PR description.
 
+## Row-level security (RLS) deployment invariant
+
+Row-level security is a **deployment invariant**, not an optional one-time script. Every
+tenant-scoped table must have RLS enabled and a least-privilege policy set for each access
+path (select/write) before a deployment is considered valid.
+
+### Policy source of truth
+
+- `scripts/setup-rls.ts` defines the expected policy set per tenant table.
+- Ordered database migrations enable RLS and install the policies.
+- Deployment checks **fail** when a tenant table is missing RLS or an expected policy, so a
+  drift between the script, migrations, and the live schema blocks rollout.
+
+### Access-path expectations
+
+Policies are defined for each identity used by the application:
+
+| Identity | Expected access |
+| -------- | --------------- |
+| `anon` | No access to tenant tables. |
+| `authenticated` (cooperative member) | Read/write only rows belonging to their cooperative. |
+| Cooperative admin | Member-level access plus admin-scoped writes within their cooperative. |
+| `service_role` | Server-only access; bypasses RLS and must never reach browser bundles. |
+
+### Service-role restrictions
+
+The service-role key is **server-only**. It must never be exposed to browser bundles, client
+components, or public environment variables. Keep it in server-side runtime configuration
+only (see `docs/SECRETS.md` for storage and rotation). Any PR that would surface the
+service-role key to client code is a security blocker.
+
+### Rollout, rollback, and recovery
+
+- **Rollout:** apply migrations in order; RLS and policies are additive and preserve existing
+  data. Run the policy tests (anon, authenticated member, cooperative admin, service-role)
+  against the migrated schema before promoting.
+- **Verification:** confirm cross-tenant access is denied for member/admin identities and
+  that the deployment check passes with no missing policies.
+- **Rollback:** revert the migration in reverse order. Because policies are additive, rolling
+  back removes the new policies without deleting tenant data; re-run the policy tests after
+  rollback.
+- **Recovery:** if a deployment check fails, do not promote. Restore the last known-good
+  migration state and reconcile `scripts/setup-rls.ts` with the migrations before retrying.
+
 ## How maintainers handle findings
 
 1. Triage the finding and assign a severity per the SLA table.

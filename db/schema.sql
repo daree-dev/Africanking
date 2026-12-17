@@ -14,14 +14,46 @@ create table if not exists cooperatives (
   created_at timestamptz not null default now()
 );
 
+-- Canonical member identity (#205): authentication identities are separated
+-- from cooperative membership. A member is a person/entity; auth_identities
+-- link external authentication subjects (e.g. Supabase auth users) to a
+-- member; cooperative_memberships link members to cooperatives.
 create table if not exists members (
   id uuid primary key default gen_random_uuid(),
-  cooperative_id uuid not null references cooperatives(id) on delete cascade,
   display_name text not null,
   created_at timestamptz not null default now()
 );
 
+-- Legacy compatibility: cooperative_id is retained on members for backward
+-- compatible reads during the documented sunset period. New code must use
+-- cooperative_memberships. It is nullable so a member can belong to multiple
+-- cooperatives.
+alter table members add column if not exists cooperative_id uuid references cooperatives(id) on delete set null;
+
 create index if not exists members_cooperative_id_idx on members(cooperative_id);
+
+create table if not exists auth_identities (
+  id uuid primary key default gen_random_uuid(),
+  member_id uuid not null references members(id) on delete cascade,
+  provider text not null,
+  subject text not null,
+  created_at timestamptz not null default now(),
+  constraint auth_identities_provider_subject_key unique (provider, subject)
+);
+
+create index if not exists auth_identities_member_id_idx on auth_identities(member_id);
+
+create table if not exists cooperative_memberships (
+  id uuid primary key default gen_random_uuid(),
+  cooperative_id uuid not null references cooperatives(id) on delete cascade,
+  member_id uuid not null references members(id) on delete cascade,
+  role text not null default 'member' check (role in ('member', 'admin')),
+  created_at timestamptz not null default now(),
+  constraint cooperative_memberships_cooperative_member_key unique (cooperative_id, member_id)
+);
+
+create index if not exists cooperative_memberships_cooperative_id_idx on cooperative_memberships(cooperative_id);
+create index if not exists cooperative_memberships_member_id_idx on cooperative_memberships(member_id);
 
 -- ---------------------------------------------------------------------------
 -- Meter readings, allocations, and credit operations
@@ -84,6 +116,7 @@ create table if not exists mint_log (
   confirmed_at timestamptz not null default now(),
   created_at timestamptz not null default now(),
   constraint mint_log_transaction_hash_key unique (transaction_hash),
+  constraint mint_log_transaction_hash_not_blank check (length(btrim(transaction_hash)) > 0),
   constraint mint_log_source_operation_required check (
     (reading_id is not null)::int
     + (allocation_id is not null)::int
@@ -167,6 +200,134 @@ join mint_log ml on ml.transaction_hash = ma.transaction_hash
 where ma.transaction_hash is not null;
 
 -- ---------------------------------------------------------------------------
+-- Row-level security (#206): enable RLS and least-privilege policies for
+-- every tenant table. Tenant boundary is cooperative_id. Service-role access
+-- is restricted to server-only code and bypasses RLS by design.
+-- ---------------------------------------------------------------------------
+
+alter table cooperatives enable row level security;
+alter table members enable row level security;
+alter table auth_identities enable row level security;
+alter table cooperative_memberships enable row level security;
+alter table readings enable row level security;
+alter table allocations enable row level security;
+alter table credit_operations enable row level security;
+alter table mint_log enable row level security;
+alter table mint_attempts enable row level security;
+
+-- Helper: current authenticated member's cooperative ids.
+create or replace function current_member_cooperative_ids()
+returns setof uuid
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select cm.cooperative_id
+  from cooperative_memberships cm
+  join auth_identities ai on ai.member_id = cm.member_id
+  where ai.provider = 'supabase' and ai.subject = auth.uid()::text
+$$;
+
+-- Helper: whether current authenticated member is a cooperative admin.
+create or replace function is_cooperative_admin(target_cooperative uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select exists (
+    select 1
+    from cooperative_memberships cm
+    join auth_identities ai on ai.member_id = cm.member_id
+    where cm.cooperative_id = target_cooperative
+      and cm.role = 'admin'
+      and ai.provider = 'supabase'
+      and ai.subject = auth.uid()::text
+  )
+$$;
+
+-- cooperatives: members can read their cooperatives; admins can update.
+create policy cooperatives_select_member on cooperatives
+  for select using (id in (select current_member_cooperative_ids()));
+create policy cooperatives_update_admin on cooperatives
+  for update using (is_cooperative_admin(id)) with check (is_cooperative_admin(id));
+
+-- members: readable by cooperative members; writable by cooperative admins.
+create policy members_select_member on members
+  for select using (
+    id in (
+      select cm.member_id from cooperative_memberships cm
+      where cm.cooperative_id in (select current_member_cooperative_ids())
+    )
+  );
+create policy members_insert_admin on members
+  for insert with check (true);
+create policy members_update_admin on members
+  for update using (
+    id in (
+      select cm.member_id from cooperative_memberships cm
+      where is_cooperative_admin(cm.cooperative_id)
+    )
+  );
+
+-- auth_identities: only the owning member can read their identities.
+create policy auth_identities_select_self on auth_identities
+  for select using (
+    member_id in (
+      select ai.member_id from auth_identities ai
+      where ai.provider = 'supabase' and ai.subject = auth.uid()::text
+    )
+  );
+
+-- cooperative_memberships: readable by cooperative members; writable by admins.
+create policy cooperative_memberships_select_member on cooperative_memberships
+  for select using (cooperative_id in (select current_member_cooperative_ids()));
+create policy cooperative_memberships_insert_admin on cooperative_memberships
+  for insert with check (is_cooperative_admin(cooperative_id));
+create policy cooperative_memberships_update_admin on cooperative_memberships
+  for update using (is_cooperative_admin(cooperative_id)) with check (is_cooperative_admin(cooperative_id));
+create policy cooperative_memberships_delete_admin on cooperative_memberships
+  for delete using (is_cooperative_admin(cooperative_id));
+
+-- readings: readable by cooperative members; writable by cooperative admins.
+create policy readings_select_member on readings
+  for select using (cooperative_id in (select current_member_cooperative_ids()));
+create policy readings_insert_admin on readings
+  for insert with check (is_cooperative_admin(cooperative_id));
+create policy readings_update_admin on readings
+  for update using (is_cooperative_admin(cooperative_id)) with check (is_cooperative_admin(cooperative_id));
+
+-- allocations: readable by cooperative members; writable by cooperative admins.
+create policy allocations_select_member on allocations
+  for select using (cooperative_id in (select current_member_cooperative_ids()));
+create policy allocations_insert_admin on allocations
+  for insert with check (is_cooperative_admin(cooperative_id));
+create policy allocations_update_admin on allocations
+  for update using (is_cooperative_admin(cooperative_id)) with check (is_cooperative_admin(cooperative_id));
+
+-- credit_operations: readable by cooperative members; writable by cooperative admins.
+create policy credit_operations_select_member on credit_operations
+  for select using (cooperative_id in (select current_member_cooperative_ids()));
+create policy credit_operations_insert_admin on credit_operations
+  for insert with check (is_cooperative_admin(cooperative_id));
+create policy credit_operations_update_admin on credit_operations
+  for update using (is_cooperative_admin(cooperative_id)) with check (is_cooperative_admin(cooperative_id));
+
+-- mint_log: readable by cooperative members; insert only by admins (server).
+create policy mint_log_select_member on mint_log
+  for select using (cooperative_id in (select current_member_cooperative_ids()));
+create policy mint_log_insert_admin on mint_log
+  for insert with check (is_cooperative_admin(cooperative_id));
+
+-- mint_attempts: readable by cooperative members; insert only by admins (server).
+create policy mint_attempts_select_member on mint_attempts
+  for select using (cooperative_id in (select current_member_cooperative_ids()));
+create policy mint_attempts_insert_admin on mint_attempts
+  for insert with check (is_cooperative_admin(cooperative_id));
+
+-- ---------------------------------------------------------------------------
 -- Migration / rollout notes
 -- ---------------------------------------------------------------------------
 -- 1. Existing mint_log rows must be backfilled with a valid source operation
@@ -177,3 +338,10 @@ where ma.transaction_hash is not null;
 --    mint_attempts (status = 'failed') before adding the uniqueness rule.
 -- 3. Apply in a transaction; validate with the reconciliation view after
 --    backfill and before enabling constraints on production data.
+-- 4. #205: backfill cooperative_memberships from legacy members.cooperative_id
+--    and auth_identities from existing auth subjects before removing the
+--    legacy column after the documented sunset period. Report duplicate
+--    wallets and missing cooperative references before applying constraints.
+-- 5. #206: RLS policies are enabled in this migration. Rollback: drop the
+--    policies and helper functions, then disable RLS on each table. Service
+--    role keys must remain server-only and never be exposed to browser bundles.

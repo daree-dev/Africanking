@@ -35,6 +35,8 @@ export type LegacyProsumerRow = {
   cooperative_id: string | null;
   display_name?: string | null;
   created_at?: string | null;
+  /** Tenant that owns the legacy row. Required to enforce tenant boundaries. */
+  tenant_id?: string | null;
 };
 
 export type ConflictKind =
@@ -50,9 +52,19 @@ export type MigrationConflict = {
 };
 
 export type MigrationPlan = {
-  members: Array<{ legacy_id: string; display_name: string | null }>;
-  identities: Array<{ legacy_id: string; member_legacy_id: string; wallet_address: string }>;
-  memberships: Array<{ legacy_id: string; member_legacy_id: string; cooperative_id: string }>;
+  members: Array<{ legacy_id: string; display_name: string | null; tenant_id: string | null }>;
+  identities: Array<{
+    legacy_id: string;
+    member_legacy_id: string;
+    wallet_address: string;
+    tenant_id: string | null;
+  }>;
+  memberships: Array<{
+    legacy_id: string;
+    member_legacy_id: string;
+    cooperative_id: string;
+    tenant_id: string | null;
+  }>;
   conflicts: MigrationConflict[];
 };
 
@@ -87,10 +99,13 @@ export function buildMigrationPlan(rows: LegacyProsumerRow[]): MigrationPlan {
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
   });
 
+  // Identity keys are scoped by tenant so a wallet in tenant A never collapses
+  // into a member in tenant B.
   const canonicalByWallet = new Map<string, string>();
   const cooperativesByWallet = new Map<string, Set<string>>();
 
   for (const row of sorted) {
+    const tenantId = row.tenant_id ?? null;
     const wallet = normalizeWallet(row.wallet_address);
     if (!wallet) {
       plan.conflicts.push({
@@ -101,15 +116,21 @@ export function buildMigrationPlan(rows: LegacyProsumerRow[]): MigrationPlan {
       continue;
     }
 
-    let memberLegacyId = canonicalByWallet.get(wallet);
+    const walletKey = `${tenantId ?? ''}:${wallet}`;
+    let memberLegacyId = canonicalByWallet.get(walletKey);
     if (!memberLegacyId) {
       memberLegacyId = row.id;
-      canonicalByWallet.set(wallet, memberLegacyId);
-      plan.members.push({ legacy_id: row.id, display_name: row.display_name ?? null });
+      canonicalByWallet.set(walletKey, memberLegacyId);
+      plan.members.push({
+        legacy_id: row.id,
+        display_name: row.display_name ?? null,
+        tenant_id: tenantId,
+      });
       plan.identities.push({
         legacy_id: row.id,
         member_legacy_id: memberLegacyId,
         wallet_address: wallet,
+        tenant_id: tenantId,
       });
     } else {
       plan.conflicts.push({
@@ -128,15 +149,16 @@ export function buildMigrationPlan(rows: LegacyProsumerRow[]): MigrationPlan {
       continue;
     }
 
-    const seen = cooperativesByWallet.get(wallet) ?? new Set<string>();
+    const seen = cooperativesByWallet.get(walletKey) ?? new Set<string>();
     if (seen.has(row.cooperative_id)) continue;
     seen.add(row.cooperative_id);
-    cooperativesByWallet.set(wallet, seen);
+    cooperativesByWallet.set(walletKey, seen);
 
     plan.memberships.push({
       legacy_id: row.id,
       member_legacy_id: memberLegacyId,
       cooperative_id: row.cooperative_id,
+      tenant_id: tenantId,
     });
 
     if (seen.size > 1) {
@@ -180,7 +202,12 @@ export async function applyMigration(
   for (const member of plan.members) {
     const { data, error } = await supabase
       .from('members')
-      .insert({ display_name: member.display_name, legacy_prosumer_id: member.legacy_id, migration_run_id: runId })
+      .insert({
+        display_name: member.display_name,
+        legacy_prosumer_id: member.legacy_id,
+        migration_run_id: runId,
+        tenant_id: member.tenant_id,
+      })
       .select('id')
       .single();
     if (error || !data) throw new Error(`Failed to insert member for ${member.legacy_id}: ${error?.message}`);
@@ -195,6 +222,7 @@ export async function applyMigration(
       kind: 'wallet',
       value: identity.wallet_address,
       migration_run_id: runId,
+      tenant_id: identity.tenant_id,
     });
     if (error) throw new Error(`Failed to insert identity for ${identity.legacy_id}: ${error.message}`);
   }
@@ -206,6 +234,7 @@ export async function applyMigration(
       member_id: memberId,
       cooperative_id: membership.cooperative_id,
       migration_run_id: runId,
+      tenant_id: membership.tenant_id,
     });
     if (error) throw new Error(`Failed to insert membership for ${membership.legacy_id}: ${error.message}`);
   }
@@ -263,7 +292,7 @@ async function main(): Promise<void> {
 
   const { data, error } = await supabase
     .from('prosumers')
-    .select('id, wallet_address, cooperative_id, display_name, created_at');
+    .select('id, wallet_address, cooperative_id, display_name, created_at, tenant_id');
   if (error) throw new Error(`Failed to read legacy prosumers: ${error.message}`);
 
   const plan = buildMigrationPlan((data ?? []) as LegacyProsumerRow[]);
@@ -285,6 +314,28 @@ async function main(): Promise<void> {
   const result = await applyMigration(supabase, plan);
   console.log(`Applied migration run ${result.run_id}.`);
   console.log(`Backward-compatible reads of legacy prosumers supported until ${MIGRATION_SUNSET}.`);
+}
+
+/**
+ * Backward-compatible read path for legacy `prosumers` rows during the sunset
+ * period. Callers should prefer the canonical tables; this helper exists so
+ * existing read paths keep working until MIGRATION_SUNSET.
+ */
+export async function readLegacyProsumers(
+  supabase: SupabaseClient,
+  tenantId: string,
+): Promise<LegacyProsumerRow[]> {
+  if (new Date().toISOString().slice(0, 10) > MIGRATION_SUNSET) {
+    throw new Error(
+      `Legacy prosumers read path sunset on ${MIGRATION_SUNSET}; use canonical member tables.`,
+    );
+  }
+  const { data, error } = await supabase
+    .from('prosumers')
+    .select('id, wallet_address, cooperative_id, display_name, created_at, tenant_id')
+    .eq('tenant_id', tenantId);
+  if (error) throw new Error(`Failed to read legacy prosumers: ${error.message}`);
+  return (data ?? []) as LegacyProsumerRow[];
 }
 
 if (require.main === module) {

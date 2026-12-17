@@ -114,6 +114,11 @@ vi.mock("@/lib/contracts-config", () => ({
 
 import { POST } from "@/app/api/mint/route"
 import { createEvidenceReference } from "@/lib/evidence"
+import {
+  reconcileMintEvidence,
+  type MintEvidenceRow,
+  type MintTransactionState,
+} from "@/lib/mint-evidence"
 
 function makeRequest(body: Record<string, unknown>) {
   return new NextRequest("http://localhost/api/mint", {
@@ -342,5 +347,122 @@ describe("POST /api/mint", () => {
     expect(evidence.evidence_hash).toMatch(/^[a-f0-9]{64}$/)
     expect(evidence.evidence_ref).toContain("#sha256=")
     expect(evidence.evidence_ref).not.toMatch(/name|email|meter_payload|personal/i)
+  })
+})
+
+describe("mint evidence referential integrity (#204)", () => {
+  const baseRow = (overrides: Partial<MintEvidenceRow> = {}): MintEvidenceRow => ({
+    id: "mint-001",
+    cooperative_id: COOP_ID,
+    source_operation_type: "reading",
+    source_operation_id: READING_ID,
+    transaction_hash: "tx-hash-123",
+    status: "confirmed",
+    ...overrides,
+  })
+
+  it("rechaza referencias de operación inválidas o ausentes", () => {
+    const invalidRows: MintEvidenceRow[] = [
+      baseRow({ source_operation_id: "" }),
+      baseRow({ source_operation_id: "   " }),
+      baseRow({ source_operation_type: "unknown" as MintEvidenceRow["source_operation_type"] }),
+      baseRow({ source_operation_type: "allocation", source_operation_id: null as unknown as string }),
+    ]
+
+    for (const row of invalidRows) {
+      const result = reconcileMintEvidence({
+        mints: [row],
+        transactions: [{ hash: "tx-hash-123", status: "SUCCESS" }],
+      })
+      expect(result.invalidReferences).toHaveLength(1)
+      expect(result.invalidReferences[0].id).toBe("mint-001")
+    }
+  })
+
+  it("acepta referencias válidas de reading, allocation y credit", () => {
+    const result = reconcileMintEvidence({
+      mints: [
+        baseRow({ id: "m-1", source_operation_type: "reading" }),
+        baseRow({ id: "m-2", source_operation_type: "allocation", transaction_hash: "tx-2" }),
+        baseRow({ id: "m-3", source_operation_type: "credit", transaction_hash: "tx-3" }),
+      ],
+      transactions: [
+        { hash: "tx-hash-123", status: "SUCCESS" },
+        { hash: "tx-2", status: "SUCCESS" },
+        { hash: "tx-3", status: "SUCCESS" },
+      ],
+    })
+
+    expect(result.invalidReferences).toHaveLength(0)
+    expect(result.duplicateTransactionHashes).toHaveLength(0)
+    expect(result.orphaned).toHaveLength(0)
+    expect(result.mismatched).toHaveLength(0)
+  })
+
+  it("detecta transaction hashes duplicados entre mints confirmados", () => {
+    const result = reconcileMintEvidence({
+      mints: [
+        baseRow({ id: "m-1", transaction_hash: "tx-dup" }),
+        baseRow({ id: "m-2", transaction_hash: "tx-dup" }),
+      ],
+      transactions: [{ hash: "tx-dup", status: "SUCCESS" }],
+    })
+
+    expect(result.duplicateTransactionHashes).toEqual(["tx-dup"])
+  })
+
+  it("separa intentos fallidos del historial de mints confirmados", () => {
+    const result = reconcileMintEvidence({
+      mints: [
+        baseRow({ id: "m-ok", transaction_hash: "tx-ok", status: "confirmed" }),
+        baseRow({ id: "m-fail", transaction_hash: "tx-fail", status: "failed" }),
+      ],
+      transactions: [
+        { hash: "tx-ok", status: "SUCCESS" },
+        { hash: "tx-fail", status: "FAILED" },
+      ],
+    })
+
+    expect(result.failedAttempts.map((r) => r.id)).toEqual(["m-fail"])
+    expect(result.confirmed.map((r) => r.id)).toEqual(["m-ok"])
+    expect(result.mismatched).toHaveLength(0)
+  })
+
+  it("marca como huérfano un mint sin transacción conocida", () => {
+    const result = reconcileMintEvidence({
+      mints: [baseRow({ id: "m-orphan", transaction_hash: "tx-missing" })],
+      transactions: [],
+    })
+
+    expect(result.orphaned.map((r) => r.id)).toEqual(["m-orphan"])
+  })
+
+  it("marca como mismatched un mint confirmado cuya transacción falló", () => {
+    const result = reconcileMintEvidence({
+      mints: [baseRow({ id: "m-mismatch", transaction_hash: "tx-failed", status: "confirmed" })],
+      transactions: [{ hash: "tx-failed", status: "FAILED" }],
+    })
+
+    expect(result.mismatched.map((r) => r.id)).toEqual(["m-mismatch"])
+  })
+
+  it("reconcilia contra estados de transacción simulados (PENDING/SUCCESS/FAILED/NOT_FOUND)", () => {
+    const states: MintTransactionState[] = ["PENDING", "SUCCESS", "FAILED", "NOT_FOUND"]
+    const mints = states.map((state, idx) =>
+      baseRow({
+        id: `m-${idx}`,
+        transaction_hash: `tx-${state}`,
+        status: state === "SUCCESS" ? "confirmed" : "pending",
+      }),
+    )
+    const transactions = states
+      .filter((s) => s !== "NOT_FOUND")
+      .map((s) => ({ hash: `tx-${s}`, status: s }))
+
+    const result = reconcileMintEvidence({ mints, transactions })
+
+    expect(result.confirmed.map((r) => r.id)).toEqual(["m-1"])
+    expect(result.orphaned.map((r) => r.id)).toEqual(["m-3"])
+    expect(result.mismatched.map((r) => r.id)).toEqual(["m-2"])
   })
 })

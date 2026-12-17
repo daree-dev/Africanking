@@ -134,8 +134,39 @@ No se necesita hardware nuevo. La cooperativa ya tiene medidores bidireccionales
 | Frontend | Next.js 16, React 19, Tailwind v4, shadcn/ui |
 | Wallet | Stellar Wallets Kit (Freighter, SEP-43) |
 | Backend | Next.js API Routes |
-| Base de datos | Supabase (cooperativas, medidores, lecturas, certificados, retiros) |
+| Base de datos | Supabase (cooperativas, miembros, medidores, lecturas, certificados, retiros, evidencia de mint) |
 | Deploy | Vercel (main branch) |
+
+---
+
+## Modelo de datos y migraciones
+
+### Identidad de miembro canónica (#205)
+
+- `members` es el registro canónico de membresía cooperativa (una fila por miembro por cooperativa, con `cooperative_id` obligatorio).
+- Las identidades de autenticación (wallet Stellar, email, sesión) se separan de la membresía en `member_identities`, vinculadas por `member_id`. Una wallet puede autenticar a un miembro, pero no define por sí sola la membresía.
+- `prosumers` queda como tabla legacy de solo lectura. La migración `migrations/*_normalize_members.sql` copia filas legacy a `members`/`member_identities` y reporta conflictos explícitos (wallets duplicadas, múltiples membresías, `cooperative_id` faltante) en `member_migration_conflicts` en lugar de descartarlos.
+- Las lecturas compatibles con `prosumers` se mantienen hasta el fin del período de sunset documentado en `docs/5-CONTRACTS.md` / notas de migración; luego se retiran en una migración posterior.
+
+### Integridad de evidencia de mint (#204)
+
+- Cada fila de `mint_log` debe referenciar la operación lógica de origen (`reading_id`, `allocation_id` o `credit_id`) mediante FK con `ON DELETE RESTRICT`; no se permiten mints huérfanos.
+- `mint_log.transaction_hash` es único (índice único parcial sobre filas confirmadas) para impedir evidencia duplicada de la misma transacción Stellar.
+- Los intentos fallidos se registran en `mint_attempts` (estado, error, hash si existe), separados del historial confirmado de `mint_log`.
+- La vista `mint_reconciliation` expone filas huérfanas o con estado/hash inconsistente entre `mint_attempts`, `mint_log` y el estado on-chain simulado; se usa en tests y en chequeos operativos.
+
+### Row-Level Security como invariante de despliegue (#206)
+
+- Toda tabla con `tenant_id`/`cooperative_id` tiene RLS habilitado en su migración (`ENABLE ROW LEVEL SECURITY`) y políticas de mínimo privilegio por ruta de acceso: `anon` (sin acceso), miembro autenticado (solo su cooperativa y sus propios registros), admin de cooperativa (su cooperativa), `service_role` (solo código server-side).
+- `scripts/setup-rls.ts` mantiene el inventario de tablas y políticas esperadas; el chequeo de despliegue falla si una tabla de tenant no tiene RLS habilitado o le falta una política esperada.
+- `SUPABASE_SERVICE_ROLE_KEY` nunca se expone en bundles de navegador; solo se usa en API Routes / server code.
+
+### Estrategia de rollout y rollback
+
+1. Migraciones ordenadas y numeradas en `migrations/` (una por issue: evidencia de mint, normalización de miembros, RLS). Cada migración es aditiva primero (columnas/tablas nuevas), luego backfill, luego constraints.
+2. Rollout: aplicar migraciones → ejecutar backfill y revisar `member_migration_conflicts` / `mint_reconciliation` → habilitar constraints y RLS → desplegar código que usa el nuevo modelo. Las lecturas legacy se mantienen durante el sunset.
+3. Rollback: cada migración incluye su `down` (drop de constraints/políticas nuevas, restauración de vistas legacy). Los datos migrados no se borran en el rollback; `prosumers` permanece intacto hasta confirmar el sunset.
+4. Validación obligatoria antes de promover: tests de referencias inválidas, hashes duplicados, reconciliación con estados de transacción simulados, conflictos de migración (wallets duplicadas, múltiples membresías, cooperativa faltante), y políticas RLS con identidades `anon`, miembro autenticado, admin de cooperativa y `service_role`, incluyendo acceso cross-tenant.
 
 ---
 
@@ -171,9 +202,11 @@ be-energy/
 │
 ├── scripts/
 │   ├── setup-db.ts                   # Schema DB (migration-safe)
+│   ├── setup-rls.ts                  # Inventario + aplicación de políticas RLS (invariante de deploy)
 │   ├── smart-meter-mock.ts           # Simulador de medidores
 │   └── simulate-testnet.ts           # Simulación testnet (legacy)
 │
+├── migrations/                       # Migraciones SQL ordenadas (mint evidence, members, RLS)
 ├── docs/                             # Documentación
 └── vercel.json                       # Deploy config
 ```
@@ -266,7 +299,7 @@ be-energy/
 |----------|----------|
 | `MINTER_SECRET_KEY` | Clave del minter para firmar mints server-side |
 | `NEXT_PUBLIC_SUPABASE_URL` | Supabase URL |
-| `SUPABASE_SERVICE_ROLE_KEY` | Supabase service key |
+| `SUPABASE_SERVICE_ROLE_KEY` | Supabase service key (solo server-side; nunca en bundles de navegador) |
 
 ---
 

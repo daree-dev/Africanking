@@ -20,6 +20,36 @@ import type {
   Verdict,
 } from "./types"
 
+/**
+ * Logical source operations a mint record may reference (#204). A mint log
+ * must always identify the operation that produced it; rows without one are
+ * orphaned evidence and are never auto-repaired.
+ */
+export const SOURCE_OPERATION_TYPES = ["reading", "allocation", "credit"] as const
+
+export type SourceOperationType = (typeof SOURCE_OPERATION_TYPES)[number]
+
+export function isValidSourceOperationType(value: unknown): value is SourceOperationType {
+  return (
+    typeof value === "string" &&
+    (SOURCE_OPERATION_TYPES as readonly string[]).includes(value)
+  )
+}
+
+/**
+ * A mint record is orphaned when it does not reference a valid logical source
+ * operation (type + id). Such rows cannot be traced back to a reading,
+ * allocation or credit and must be surfaced for manual review.
+ */
+export function isOrphanedMintRecord(record: MintRecord): boolean {
+  const type = (record as { source_operation_type?: unknown }).source_operation_type
+  const id = (record as { source_operation_id?: unknown }).source_operation_id
+  if (!isValidSourceOperationType(type)) return true
+  if (id == null) return true
+  if (typeof id === "string" && id.trim() === "") return true
+  return false
+}
+
 const STROOPS_PER_UNIT = BigInt(10_000_000)
 
 /** Convert a kWh value (REAL column) to the i128 stroop amount the mint route sends. */
@@ -122,6 +152,20 @@ export function reconcileRecord(
 ): ReconciliationResult {
   const completed = isCompleted(record)
 
+  // ---- Orphaned evidence: no valid source operation reference --------------
+  if (isOrphanedMintRecord(record)) {
+    return result(
+      record,
+      "conflicting_evidence",
+      [
+        `mint row has no valid source operation reference ` +
+          `(source_operation_type must be one of ${SOURCE_OPERATION_TYPES.join(", ")} and source_operation_id must be set)`,
+      ],
+      null,
+      true
+    )
+  }
+
   // ---- No hash stored ------------------------------------------------------
   if (!record.tx_hash) {
     if (completed) {
@@ -159,6 +203,9 @@ export function reconcileRecord(
   }
 
   // ---- Finalized FAILED -----------------------------------------------------
+  // Failed attempts are evidence of a failed submission, never confirmed mint
+  // history. They are kept separately (status 'failed' / cleared hash) and are
+  // never promoted to a completed state.
   if (evidence.status === "FAILED") {
     const reasons = [`transaction ${record.tx_hash} finalized as FAILED in ledger ${evidence.ledger}`]
 
@@ -180,8 +227,13 @@ export function reconcileRecord(
         reasons.push("clear the failed hash so the mint is no longer blocked as 'already submitted'")
         return result(record, "pending_but_failed", reasons, patch(record, { mint_tx_hash: null }))
       }
+      if (record.status === "failed") {
+        reasons.push("failed attempt is recorded separately from confirmed mint history")
+        return result(record, "consistent", reasons)
+      }
     } else {
       if (record.status === "failed") {
+        reasons.push("failed attempt is recorded separately from confirmed mint history")
         return result(record, "consistent", reasons)
       }
       if (record.status === "minted" || record.status === "pending") {
@@ -207,6 +259,16 @@ export function reconcileRecord(
 
   const reasons = [`transaction ${record.tx_hash} finalized as SUCCESS in ledger ${evidence.ledger}`]
 
+  // A row that is already recorded as a failed attempt cannot be confirmed by
+  // a SUCCESS transaction: the stored hash belongs to failed-attempt evidence.
+  if (record.status === "failed") {
+    reasons.push(
+      "row is recorded as a failed attempt but the stored hash finalized as SUCCESS; " +
+        "failed-attempt evidence must not be promoted to confirmed mint history"
+    )
+    return result(record, "conflicting_evidence", reasons, null, true)
+  }
+
   if (completed) {
     return result(record, "consistent", reasons)
   }
@@ -221,11 +283,47 @@ export function reconcileRecord(
     )
   }
 
-  if (record.kind === "reading" && (record.status === "pending" || record.status === "failed")) {
+  if (record.kind === "reading" && record.status === "pending") {
     reasons.push("mark reading 'minted'")
     return result(record, "pending_but_confirmed", reasons, patch(record, { status: "minted" }))
   }
 
   reasons.push(`unrecognised status '${record.status}'`)
   return result(record, "conflicting_evidence", reasons, null, true)
+}
+
+/**
+ * Reconciliation query helper: given all mint records and the finalized
+ * evidence keyed by transaction hash, return the rows that are orphaned
+ * (missing/invalid source operation) or whose evidence mismatches the stored
+ * record. Intended for the reconciliation report / SQL parity check.
+ */
+export function findOrphanedOrMismatched(
+  records: MintRecord[],
+  evidenceByHash: Map<string, TransactionEvidence>
+): ReconciliationResult[] {
+  const flagged: ReconciliationResult[] = []
+  for (const record of records) {
+    if (isOrphanedMintRecord(record)) {
+      flagged.push(
+        result(
+          record,
+          "conflicting_evidence",
+          [
+            `orphaned mint row: missing or invalid source operation reference ` +
+              `(source_operation_type must be one of ${SOURCE_OPERATION_TYPES.join(", ")})`,
+          ],
+          null,
+          true
+        )
+      )
+      continue
+    }
+    const evidence = record.tx_hash ? evidenceByHash.get(record.tx_hash) ?? null : null
+    const outcome = reconcileRecord(record, evidence)
+    if (outcome.verdict !== "consistent" && outcome.verdict !== "not_submitted") {
+      flagged.push(outcome)
+    }
+  }
+  return flagged
 }

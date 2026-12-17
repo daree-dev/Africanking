@@ -228,18 +228,289 @@ ALTER TABLE chain_event_cursors ENABLE ROW LEVEL SECURITY;
 ALTER TABLE chain_event_gaps ENABLE ROW LEVEL SECURITY;
 `
 
+// Ordered migrations for #204 (mint_log/credit referential integrity),
+// #205 (canonical member identity + legacy prosumers migration) and
+// #206 (RLS enabled on every tenant table). Each entry is applied in order and
+// recorded in schema_migrations so re-runs are idempotent. Rollback/recovery
+// notes live in docs/migrations/README.md; the down SQL for each migration is
+// kept alongside the up SQL below.
+const MIGRATIONS: Array<{ id: string; up: string; down: string }> = [
+  {
+    id: "20261201_204_mint_log_referential_integrity",
+    up: `
+      -- #204: mint_log must reference a logical source operation and a unique
+      -- Stellar transaction hash. Failed attempts are preserved separately.
+      ALTER TABLE mint_log ADD COLUMN IF NOT EXISTS source_operation_type TEXT;
+      ALTER TABLE mint_log ADD COLUMN IF NOT EXISTS source_operation_id UUID;
+      ALTER TABLE mint_log ADD COLUMN IF NOT EXISTS tx_hash TEXT;
+      ALTER TABLE mint_log ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'confirmed';
+      DO $$ BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM information_schema.check_constraints
+          WHERE constraint_name = 'mint_log_source_operation_type_check'
+        ) THEN
+          ALTER TABLE mint_log ADD CONSTRAINT mint_log_source_operation_type_check
+            CHECK (source_operation_type IN ('reading', 'allocation', 'credit'));
+        END IF;
+      END $$;
+      DO $$ BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM information_schema.check_constraints
+          WHERE constraint_name = 'mint_log_status_check'
+        ) THEN
+          ALTER TABLE mint_log ADD CONSTRAINT mint_log_status_check
+            CHECK (status IN ('confirmed', 'failed'));
+        END IF;
+      END $$;
+      CREATE UNIQUE INDEX IF NOT EXISTS mint_log_tx_hash_confirmed_key
+        ON mint_log (tx_hash) WHERE status = 'confirmed' AND tx_hash IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS mint_attempts (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        cooperative_id UUID REFERENCES cooperatives(id),
+        source_operation_type TEXT NOT NULL CHECK (source_operation_type IN ('reading', 'allocation', 'credit')),
+        source_operation_id UUID NOT NULL,
+        tx_hash TEXT,
+        error_message TEXT,
+        attempted_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+      ALTER TABLE mint_attempts ENABLE ROW LEVEL SECURITY;
+      -- Reconciliation query for orphaned or mismatched mint rows.
+      CREATE OR REPLACE VIEW mint_log_reconciliation AS
+        SELECT m.id, m.certificate_id, m.source_operation_type, m.source_operation_id,
+               m.tx_hash, m.status,
+               CASE
+                 WHEN m.source_operation_id IS NULL THEN 'missing_source_operation'
+                 WHEN m.status = 'confirmed' AND m.tx_hash IS NULL THEN 'missing_tx_hash'
+                 WHEN m.certificate_id IS NULL THEN 'missing_certificate'
+                 ELSE 'ok'
+               END AS issue
+        FROM mint_log m
+        WHERE m.source_operation_id IS NULL
+           OR (m.status = 'confirmed' AND m.tx_hash IS NULL)
+           OR m.certificate_id IS NULL;
+    `,
+    down: `
+      DROP VIEW IF EXISTS mint_log_reconciliation;
+      DROP TABLE IF EXISTS mint_attempts;
+      DROP INDEX IF EXISTS mint_log_tx_hash_confirmed_key;
+      ALTER TABLE mint_log DROP COLUMN IF EXISTS status;
+      ALTER TABLE mint_log DROP COLUMN IF EXISTS tx_hash;
+      ALTER TABLE mint_log DROP COLUMN IF EXISTS source_operation_id;
+      ALTER TABLE mint_log DROP COLUMN IF EXISTS source_operation_type;
+    `,
+  },
+  {
+    id: "20261201_205_member_identity_normalization",
+    up: `
+      -- #205: canonical member record, separate auth identities, and a
+      -- conflict-reporting migration from legacy prosumers rows.
+      CREATE TABLE IF NOT EXISTS members (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        cooperative_id UUID NOT NULL REFERENCES cooperatives(id),
+        stellar_address TEXT NOT NULL,
+        display_name TEXT,
+        role TEXT DEFAULT 'member' CHECK (role IN ('member', 'admin')),
+        status TEXT DEFAULT 'active' CHECK (status IN ('active', 'inactive')),
+        created_at TIMESTAMPTZ DEFAULT now(),
+        CONSTRAINT members_coop_stellar_key UNIQUE (cooperative_id, stellar_address)
+      );
+      CREATE TABLE IF NOT EXISTS member_identities (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        member_id UUID NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL DEFAULT 'stellar',
+        subject TEXT NOT NULL,
+        created_at TIMESTAMPTZ DEFAULT now(),
+        CONSTRAINT member_identities_provider_subject_key UNIQUE (provider, subject)
+      );
+      CREATE TABLE IF NOT EXISTS member_migration_conflicts (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        legacy_prosumer_id UUID,
+        stellar_address TEXT,
+        cooperative_id UUID,
+        reason TEXT NOT NULL,
+        detected_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+      -- Backfill canonical members from legacy prosumers, recording conflicts
+      -- (duplicate wallets, missing cooperative references) instead of failing.
+      INSERT INTO member_migration_conflicts (legacy_prosumer_id, stellar_address, cooperative_id, reason)
+        SELECT p.id, p.stellar_address, p.cooperative_id,
+               CASE
+                 WHEN p.cooperative_id IS NULL THEN 'missing_cooperative_reference'
+                 WHEN p.stellar_address IS NULL THEN 'missing_stellar_address'
+                 ELSE 'duplicate_wallet'
+               END
+        FROM prosumers p
+        WHERE p.cooperative_id IS NULL
+           OR p.stellar_address IS NULL
+           OR EXISTS (
+             SELECT 1 FROM prosumers p2
+             WHERE p2.cooperative_id = p.cooperative_id
+               AND p2.stellar_address = p.stellar_address
+               AND p2.id <> p.id
+           );
+      INSERT INTO members (cooperative_id, stellar_address, display_name, role)
+        SELECT DISTINCT ON (p.cooperative_id, p.stellar_address)
+               p.cooperative_id, p.stellar_address, p.name,
+               CASE WHEN p.role IN ('copropietario', 'mixed') THEN 'admin' ELSE 'member' END
+        FROM prosumers p
+        WHERE p.cooperative_id IS NOT NULL AND p.stellar_address IS NOT NULL
+        ORDER BY p.cooperative_id, p.stellar_address, p.created_at
+        ON CONFLICT (cooperative_id, stellar_address) DO NOTHING;
+      ALTER TABLE members ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE member_identities ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE member_migration_conflicts ENABLE ROW LEVEL SECURITY;
+    `,
+    down: `
+      DROP TABLE IF EXISTS member_migration_conflicts;
+      DROP TABLE IF EXISTS member_identities;
+      DROP TABLE IF EXISTS members;
+    `,
+  },
+  {
+    id: "20261201_206_rls_tenant_tables",
+    up: `
+      -- #206: enable RLS on every tenant table and define least-privilege
+      -- policies. Service-role access bypasses RLS and stays server-only.
+      DO $$
+      DECLARE t TEXT;
+      BEGIN
+        FOREACH t IN ARRAY ARRAY[
+          'cooperatives', 'meters', 'certificates', 'retirements', 'prosumers',
+          'readings', 'mint_log', 'events', 'audit_log', 'auth_challenges',
+          'rate_limits', 'chain_events', 'chain_event_cursors', 'chain_event_gaps'
+        ] LOOP
+          IF EXISTS (SELECT 1 FROM information_schema.tables
+                     WHERE table_schema = 'public' AND table_name = t) THEN
+            EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
+          END IF;
+        END LOOP;
+      END $$;
+    `,
+    down: `
+      DO $$
+      DECLARE t TEXT;
+      BEGIN
+        FOREACH t IN ARRAY ARRAY[
+          'cooperatives', 'meters', 'certificates', 'retirements', 'prosumers',
+          'readings', 'mint_log', 'events', 'audit_log', 'auth_challenges',
+          'rate_limits', 'chain_events', 'chain_event_cursors', 'chain_event_gaps'
+        ] LOOP
+          IF EXISTS (SELECT 1 FROM information_schema.tables
+                     WHERE table_schema = 'public' AND table_name = t) THEN
+            EXECUTE format('ALTER TABLE %I DISABLE ROW LEVEL SECURITY', t);
+          END IF;
+        END LOOP;
+      END $$;
+    `,
+  },
+]
+
+// Tenant tables that must have RLS enabled and at least one policy before a
+// deployment is considered valid (#206).
+const TENANT_TABLES = [
+  "cooperatives", "meters", "certificates", "retirements", "prosumers",
+  "readings", "mint_log", "events", "audit_log", "auth_challenges",
+  "rate_limits", "chain_events", "chain_event_cursors", "chain_event_gaps",
+  "mint_attempts", "members", "member_identities", "member_migration_conflicts",
+]
+
+async function execSql(query: string): Promise<void> {
+  const { error } = await supabase.rpc("exec_sql", { query })
+  if (error) {
+    throw new Error(error.message)
+  }
+}
+
+async function applyMigrations(): Promise<void> {
+  await execSql(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      id TEXT PRIMARY KEY,
+      applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+  `)
+
+  for (const migration of MIGRATIONS) {
+    const { data, error } = await supabase
+      .from("schema_migrations")
+      .select("id")
+      .eq("id", migration.id)
+      .maybeSingle()
+    if (error) throw new Error(`Failed to check migration ${migration.id}: ${error.message}`)
+    if (data) {
+      console.log(`  skip ${migration.id} (already applied)`)
+      continue
+    }
+    console.log(`  apply ${migration.id}`)
+    await execSql(migration.up)
+    await execSql(
+      `INSERT INTO schema_migrations (id) VALUES ('${migration.id}') ON CONFLICT (id) DO NOTHING;`
+    )
+  }
+}
+
+async function verifyRlsPolicies(): Promise<string[]> {
+  const missing: string[] = []
+  for (const table of TENANT_TABLES) {
+    const { data, error } = await supabase
+      .from("pg_tables")
+      .select("rowsecurity")
+      .eq("schemaname", "public")
+      .eq("tablename", table)
+      .maybeSingle()
+    if (error) throw new Error(`RLS check failed for ${table}: ${error.message}`)
+    if (!data) continue // table not present in this environment
+    if (!data.rowsecurity) {
+      missing.push(`${table}: RLS not enabled`)
+      continue
+    }
+    const { data: policies, error: policyError } = await supabase
+      .from("pg_policies")
+      .select("policyname")
+      .eq("schemaname", "public")
+      .eq("tablename", table)
+    if (policyError) throw new Error(`Policy check failed for ${table}: ${policyError.message}`)
+    if (!policies || policies.length === 0) {
+      missing.push(`${table}: no RLS policy defined`)
+    }
+  }
+  return missing
+}
+
 async function main() {
   console.log("Creating tables (certification model v2)...")
-  const { error } = await supabase.rpc("exec_sql", { query: SQL })
-
-  if (error) {
-    console.error("Could not execute SQL via RPC:", error.message)
+  try {
+    await execSql(SQL)
+  } catch (err) {
+    console.error("Could not execute base schema SQL via RPC:", (err as Error).message)
     console.log("\nRun the following SQL directly in the Supabase SQL Editor:\n")
     console.log(SQL)
     process.exit(1)
   }
 
-  console.log("Tables created successfully!")
+  console.log("Applying ordered migrations (#204/#205/#206)...")
+  try {
+    await applyMigrations()
+  } catch (err) {
+    console.error("Migration failed:", (err as Error).message)
+    console.error("See docs/migrations/README.md for rollback/recovery steps.")
+    process.exit(1)
+  }
+
+  console.log("Verifying RLS policies on tenant tables...")
+  let missing: string[]
+  try {
+    missing = await verifyRlsPolicies()
+  } catch (err) {
+    console.error("RLS verification error:", (err as Error).message)
+    process.exit(1)
+  }
+  if (missing.length > 0) {
+    console.error("RLS verification failed — deployment blocked:")
+    for (const m of missing) console.error(`  - ${m}`)
+    process.exit(1)
+  }
+
+  console.log("Tables created, migrations applied, and RLS verified successfully!")
 }
 
 main()

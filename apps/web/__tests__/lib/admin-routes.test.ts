@@ -62,3 +62,31 @@ describe("admin actions", () => {
     expect(new Set(all).size).toBe(all.length)
   })
 })
+
+describe("#206 tenant boundaries and RLS expectations", () => {
+  it("keeps cooperative admins scoped to their own cooperatives", () => {
+    const otherCoopAdmin = {
+      cooperative_ids: ["c1"],
+      admin_cooperative_ids: ["c2"],
+      is_super_admin: false,
+    }
+    // A cooperative admin whose admin scope does not intersect their memberships
+    // must not be routed into a cooperative admin surface.
+    expect(getAdminScopes(otherCoopAdmin)).toEqual(["cooperative"])
+    expect(resolveAdminHome(otherCoopAdmin)).toBe(ADMIN_ROUTES.cooperative)
+  })
+
+  it("does not grant admin scopes to anonymous or plain member identities", () => {
+    expect(getAdminScopes(null)).toEqual([])
+    expect(getAdminScopes(member)).toEqual([])
+    expect(resolveAdminHome(member)).toBeNull()
+  })
+
+  it("never redirects legacy admin links to another tenant's surface", () => {
+    const target = buildLegacyAdminRedirect({ cooperative: "c2", section: "pipeline" })
+    const url = new URL(target, "http://x")
+    expect(url.origin).toBe("http://x")
+    expect(url.pathname).toBe("/dashboard/admin")
+    expect(url.searchParams.get("section")).toBe("pipeline")
+  })
+})

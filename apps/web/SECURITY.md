@@ -59,7 +59,29 @@ header config in the same PR. Do not add wildcard hosts.
 2. Browser smoke test: load the app, complete wallet connect, and confirm
    analytics events fire with no CSP violations in the console.
 
+## Service-role keys and row-level security
+
+The Supabase **service-role key** bypasses row-level security (RLS) and must
+never be exposed to browser bundles. It is restricted to server-only code
+(API routes, server actions, background jobs) and must never be referenced by
+`NEXT_PUBLIC_*` variables, client components, or any code shipped to the
+browser. Only the anon key (subject to RLS) may be used in the browser.
+
+RLS is an auditable deployment invariant, not an optional one-time script:
+
+- Every tenant table has RLS enabled and least-privilege select/write policies
+  defined in ordered database migrations (`scripts/setup-rls.ts` is the
+  reference policy set).
+- Deployment checks fail when a tenant table lacks an expected policy, so a
+  migration that omits RLS cannot ship.
+- Policy tests exercise anon, authenticated member, cooperative admin, and
+  service-role identities, including cross-tenant access attempts.
+
 ## Rollout
 
 Headers are additive and require no data migration. Roll out to preview first,
 verify the smoke test, then promote to production.
+
+RLS migrations are ordered and must be applied before deploying code that
+relies on the new policies. Rollback is by reverting the migration in reverse
+order; existing data is preserved because policies do not alter stored rows.

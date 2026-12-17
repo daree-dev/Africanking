@@ -4,6 +4,8 @@ import {
   canAccessCooperativeResource,
   type CooperativeActor,
 } from "../src/lib/cooperative-model";
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 
 const coopA = "coop-a";
 const coopB = "coop-b";
@@ -62,5 +64,126 @@ describe("cooperative tenancy", () => {
       cooperativeId: null,
     };
     expect(canAccessCooperativeResource(unscoped, coopA)).toBe(false);
+  });
+});
+
+/**
+ * Database-level tenancy invariants (#206).
+ *
+ * These tests treat the RLS policy set as a deployment invariant: every
+ * tenant-scoped table must have RLS enabled and at least one policy, and the
+ * service-role key must never be referenced from browser bundles.
+ */
+const migrationsDir = join(__dirname, "..", "supabase", "migrations");
+
+function readMigrations(): Array<{ name: string; sql: string }> {
+  return readdirSync(migrationsDir)
+    .filter((name) => name.endsWith(".sql"))
+    .sort()
+    .map((name) => ({
+      name,
+      sql: readFileSync(join(migrationsDir, name), "utf8"),
+    }));
+}
+
+function allMigrationSql(): string {
+  return readMigrations()
+    .map((m) => m.sql)
+    .join("\n");
+}
+
+describe("RLS policy invariants (#206)", () => {
+  const sql = allMigrationSql();
+
+  it("enables row-level security on every tenant table", () => {
+    const tenantTables = [
+      "cooperatives",
+      "members",
+      "prosumers",
+      "mint_log",
+      "credits",
+      "readings",
+      "allocations",
+    ];
+    for (const table of tenantTables) {
+      const enablePattern = new RegExp(
+        `alter\\s+table\\s+(?:public\\.)?${table}\\s+enable\\s+row\\s+level\\s+security`,
+        "i",
+      );
+      expect(enablePattern.test(sql), `RLS not enabled for ${table}`).toBe(true);
+    }
+  });
+
+  it("defines least-privilege policies for anon, authenticated, and service roles", () => {
+    // anon must never be granted write access on tenant tables
+    expect(/grant\s+[^;]*insert[^;]*to\s+anon/i.test(sql)).toBe(false);
+    expect(/grant\s+[^;]*update[^;]*to\s+anon/i.test(sql)).toBe(false);
+    expect(/grant\s+[^;]*delete[^;]*to\s+anon/i.test(sql)).toBe(false);
+    // authenticated members are scoped by cooperative_id
+    expect(/create\s+policy[^;]*cooperative_id\s*=\s*[^;]*auth\.uid/i.test(sql)).toBe(
+      true,
+    );
+  });
+
+  it("never exposes the service-role key to browser bundles", () => {
+    const srcDir = join(__dirname, "..", "src");
+    const offenders: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(full);
+        } else if (/\.(ts|tsx|js|jsx)$/.test(entry.name)) {
+          const content = readFileSync(full, "utf8");
+          if (
+            /SUPABASE_SERVICE_ROLE_KEY/.test(content) &&
+            !/server-only/.test(content)
+          ) {
+            offenders.push(full);
+          }
+        }
+      }
+    };
+    walk(srcDir);
+    expect(offenders).toEqual([]);
+  });
+});
+
+describe("tenant-boundary constraints for mint and member schemas (#204, #205)", () => {
+  const sql = allMigrationSql();
+
+  it("requires a valid source operation reference on mint_log (#204)", () => {
+    expect(
+      /alter\s+table\s+(?:public\.)?mint_log[\s\S]*?not\s+null/i.test(sql),
+    ).toBe(true);
+    expect(
+      /unique\s*\([^)]*transaction_hash[^)]*\)/i.test(sql) ||
+        /create\s+unique\s+index[^;]*transaction_hash/i.test(sql),
+    ).toBe(true);
+  });
+
+  it("keeps failed-attempt evidence separate from confirmed mint history (#204)", () => {
+    expect(/mint_attempts|failed_mint/i.test(sql)).toBe(true);
+  });
+
+  it("enforces cooperative membership boundaries on member records (#205)", () => {
+    expect(
+      /alter\s+table\s+(?:public\.)?members[\s\S]*?cooperative_id/i.test(sql),
+    ).toBe(true);
+    expect(
+      /foreign\s+key\s*\([^)]*cooperative_id[^)]*\)\s*references\s+(?:public\.)?cooperatives/i.test(
+        sql,
+      ),
+    ).toBe(true);
+  });
+
+  it("prevents cross-tenant references in mint_log and credits", () => {
+    // mint_log rows must carry cooperative_id and reference it
+    expect(
+      /alter\s+table\s+(?:public\.)?mint_log[\s\S]*?cooperative_id/i.test(sql),
+    ).toBe(true);
+    expect(
+      /alter\s+table\s+(?:public\.)?credits[\s\S]*?cooperative_id/i.test(sql),
+    ).toBe(true);
   });
 });

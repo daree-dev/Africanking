@@ -42,3 +42,213 @@ model AuditEvent {
   @@index([operationId])
   @@index([createdAt])
 }
+
+// ---------------------------------------------------------------------------
+// Tenant boundary (#206)
+// ---------------------------------------------------------------------------
+
+/// Cooperative tenant boundary. Every tenant-scoped table carries a
+/// `cooperativeId` foreign key to this model so RLS policies can be expressed
+/// uniformly as `cooperative_id = current_setting('app.cooperative_id')`.
+/// See docs/rls-policy-inventory.md and scripts/setup-rls.ts.
+model Cooperative {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  memberships CooperativeMembership[]
+  members     Member[]
+  mintLogs    MintLog[]
+  mintAttempts MintAttempt[]
+  readings    Reading[]
+  allocations Allocation[]
+  credits     Credit[]
+
+  @@index([slug])
+}
+
+// ---------------------------------------------------------------------------
+// Member identity and cooperative membership (#205)
+// ---------------------------------------------------------------------------
+
+/// Authentication identity, separated from cooperative membership so a single
+/// login can belong to multiple cooperatives and a member record can exist
+/// before an auth account is provisioned.
+model AuthIdentity {
+  id           String   @id @default(cuid())
+  /// External auth provider subject (e.g. Supabase auth.users.id).
+  provider     String   @default("supabase")
+  subject      String
+  email        String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  member Member?
+
+  @@unique([provider, subject])
+  @@index([email])
+}
+
+/// Canonical member record. Replaces legacy `Prosumer` rows; legacy reads are
+/// served through a compatibility view during the documented sunset period.
+model Member {
+  id             String   @id @default(cuid())
+  cooperativeId  String
+  authIdentityId String?  @unique
+  displayName    String
+  /// Normalized wallet address (lowercased) used for Stellar settlement.
+  walletAddress  String?
+  status         String   @default("ACTIVE") // ACTIVE | SUSPENDED | ARCHIVED
+  /// Set when this row was migrated from a legacy prosumer record.
+  legacyProsumerId String? @unique
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  cooperative  Cooperative            @relation(fields: [cooperativeId], references: [id])
+  authIdentity AuthIdentity?          @relation(fields: [authIdentityId], references: [id])
+  memberships  CooperativeMembership[]
+  mintLogs     MintLog[]
+  mintAttempts MintAttempt[]
+
+  @@unique([cooperativeId, walletAddress])
+  @@index([cooperativeId])
+  @@index([status])
+}
+
+/// Join between a canonical member and a cooperative, carrying role and
+/// membership lifecycle. A member may hold at most one active membership per
+/// cooperative.
+model CooperativeMembership {
+  id            String   @id @default(cuid())
+  cooperativeId String
+  memberId      String
+  role          String   @default("MEMBER") // MEMBER | ADMIN | OPERATOR
+  status        String   @default("ACTIVE") // ACTIVE | INVITED | REVOKED
+  joinedAt      DateTime @default(now())
+  revokedAt     DateTime?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  cooperative Cooperative @relation(fields: [cooperativeId], references: [id])
+  member      Member      @relation(fields: [memberId], references: [id])
+
+  @@unique([cooperativeId, memberId])
+  @@index([cooperativeId, status])
+  @@index([memberId])
+}
+
+// ---------------------------------------------------------------------------
+// Metering, allocation and credit ledger (#204)
+// ---------------------------------------------------------------------------
+
+/// Meter reading submitted for a cooperative member.
+model Reading {
+  id            String   @id @default(cuid())
+  cooperativeId String
+  memberId      String
+  meterId       String
+  valueKwh      Decimal  @db.Decimal(18, 6)
+  readAt        DateTime
+  status        String   @default("PENDING") // PENDING | APPROVED | REJECTED
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  cooperative Cooperative @relation(fields: [cooperativeId], references: [id])
+  allocations Allocation[]
+
+  @@index([cooperativeId, memberId])
+  @@index([cooperativeId, meterId])
+}
+
+/// Allocation of approved reading energy to a member for a period.
+model Allocation {
+  id            String   @id @default(cuid())
+  cooperativeId String
+  readingId     String
+  memberId      String
+  periodStart   DateTime
+  periodEnd     DateTime
+  energyKwh     Decimal  @db.Decimal(18, 6)
+  status        String   @default("DRAFT") // DRAFT | FINALIZED | CANCELLED
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  cooperative Cooperative @relation(fields: [cooperativeId], references: [id])
+  reading     Reading     @relation(fields: [readingId], references: [id])
+  credits     Credit[]
+
+  @@index([cooperativeId, memberId])
+  @@index([cooperativeId, periodStart, periodEnd])
+}
+
+/// Generation credit assigned to a cooperative member.
+model Credit {
+  id            String   @id @default(cuid())
+  cooperativeId String
+  allocationId  String
+  memberId      String
+  amountKwh     Decimal  @db.Decimal(18, 6)
+  status        String   @default("ISSUED") // ISSUED | MINTED | RETIRED | VOID
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  cooperative Cooperative @relation(fields: [cooperativeId], references: [id])
+  allocation  Allocation  @relation(fields: [allocationId], references: [id])
+  mintLogs    MintLog[]
+
+  @@index([cooperativeId, memberId])
+  @@index([cooperativeId, status])
+}
+
+/// Confirmed mint history. Every row must reference a logical source
+/// operation (reading/allocation/credit) and the Stellar transaction hash that
+/// confirmed it. Transaction hashes are unique across confirmed mints.
+model MintLog {
+  id            String   @id @default(cuid())
+  cooperativeId String
+  memberId      String
+  creditId      String
+  /// Logical source operation reference (required, non-null).
+  operationRef  String
+  /// Stellar transaction hash confirming the mint (unique).
+  txHash        String   @unique
+  amountKwh     Decimal  @db.Decimal(18, 6)
+  status        String   @default("CONFIRMED") // CONFIRMED | REVERSED
+  confirmedAt   DateTime @default(now())
+  createdAt     DateTime @default(now())
+
+  cooperative Cooperative @relation(fields: [cooperativeId], references: [id])
+  member      Member      @relation(fields: [memberId], references: [id])
+  credit      Credit      @relation(fields: [creditId], references: [id])
+
+  @@index([cooperativeId, memberId])
+  @@index([cooperativeId, creditId])
+  @@index([operationRef])
+}
+
+/// Failed mint attempt evidence, stored separately from confirmed MintLog
+/// history so retries and failures remain auditable without polluting the
+/// confirmed ledger. `txHash` is nullable because a failed attempt may never
+/// have produced a transaction.
+model MintAttempt {
+  id            String   @id @default(cuid())
+  cooperativeId String
+  memberId      String
+  creditId      String?
+  operationRef  String
+  txHash        String?
+  errorCode     String?
+  errorMessage  String?
+  status        String   @default("FAILED") // FAILED | RETRYING | ABANDONED
+  attemptedAt   DateTime @default(now())
+  createdAt     DateTime @default(now())
+
+  cooperative Cooperative @relation(fields: [cooperativeId], references: [id])
+  member      Member      @relation(fields: [memberId], references: [id])
+
+  @@index([cooperativeId, memberId])
+  @@index([operationRef])
+  @@index([txHash])
+}

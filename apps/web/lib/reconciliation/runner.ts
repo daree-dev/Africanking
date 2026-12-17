@@ -1,6 +1,15 @@
 /**
  * Orchestrates reconciliation: load DB rows, gather evidence, apply rules,
  * and (only when explicitly requested) apply safe repairs with an audit trail.
+ *
+ * #204: mint evidence referential integrity. The runner now:
+ *  - loads mint_log rows through the `mint_log_reconciliation` view, which
+ *    joins each mint record to its logical source operation
+ *    (reading / allocation / credit) and to the confirming Stellar transaction,
+ *    flagging orphaned or mismatched rows;
+ *  - reports orphaned/mismatched rows explicitly (see `orphans` in the report);
+ *  - keeps failed-attempt evidence (mint_attempts) separate from confirmed
+ *    mint history (mint_log) and surfaces attempts that never confirmed.
  */
 
 import type { SupabaseClient } from "@supabase/supabase-js"
@@ -31,9 +40,20 @@ export interface OperationReport extends ReconciliationResult {
   outcome: RepairOutcome | null
 }
 
+/** A mint_log row that cannot be tied to a valid source operation or tx. */
+export interface OrphanReport {
+  mint_log_id: string
+  tx_hash: string | null
+  cooperative_id: string | null
+  source_kind: string | null
+  source_id: string | null
+  issue: string
+}
+
 export interface RunReport {
   mode: "dry-run" | "apply"
   operations: OperationReport[]
+  orphans: OrphanReport[]
   summary: Record<string, number>
 }
 
@@ -47,6 +67,12 @@ function mintableKwh(r: {
   return Math.max(0, r.kwh_generated - r.kwh_self_consumed)
 }
 
+/**
+ * Load mint evidence rows from the reconciliation view. The view is the
+ * single source of truth for referential integrity: it exposes the mint_log
+ * row alongside its resolved source operation and transaction state, plus an
+ * `integrity_issue` column that is non-null for orphaned/mismatched rows.
+ */
 export async function loadMintRecords(
   supabase: SupabaseClient,
   defaultContract: string,
@@ -55,68 +81,82 @@ export async function loadMintRecords(
 ): Promise<MintRecord[]> {
   const records: MintRecord[] = []
 
-  // mint_log holds the recipient actually used at mint time (custodial minter
-  // for certificates, prosumer for readings). It is the best expected recipient.
-  const { data: logs, error: logError } = await supabase
-    .from("mint_log")
-    .select("tx_hash, prosumer_address")
-  if (logError) throw new Error(`failed to load mint_log: ${logError.message}`)
-  const recipientByHash = new Map<string, string>(
-    (logs ?? []).map((l: { tx_hash: string; prosumer_address: string }) => [l.tx_hash, l.prosumer_address])
-  )
+  const { data: viewRows, error: viewError } = await supabase
+    .from("mint_log_reconciliation")
+    .select(
+      "mint_log_id, tx_hash, prosumer_address, cooperative_id, source_kind, source_id, source_status, expected_kwh, token_amount, token_contract_address, integrity_issue, tx_state"
+    )
+    .order("created_at", { ascending: true })
+    .limit(limit)
+  if (viewError) throw new Error(`failed to load mint_log_reconciliation: ${viewError.message}`)
 
-  if (kinds.includes("certificate")) {
-    const { data, error } = await supabase
-      .from("certificates")
-      .select("id, cooperative_id, status, mint_tx_hash, total_kwh, token_amount, cooperatives(token_contract_address)")
-      .or("mint_tx_hash.not.is.null,status.neq.pending")
-      .order("created_at", { ascending: true })
-      .limit(limit)
-    if (error) throw new Error(`failed to load certificates: ${error.message}`)
+  for (const row of viewRows ?? []) {
+    const kind: MintRecord["kind"] = row.source_kind === "certificate" ? "certificate" : "reading"
+    if (!kinds.includes(kind)) continue
 
-    for (const c of data ?? []) {
-      const coop = (c as { cooperatives?: { token_contract_address?: string | null } | null }).cooperatives
-      records.push({
-        kind: "certificate",
-        id: c.id,
-        cooperative_id: c.cooperative_id,
-        status: c.status,
-        tx_hash: c.mint_tx_hash,
-        expected_kwh: c.total_kwh,
-        expected_contract: coop?.token_contract_address || defaultContract,
-        expected_recipient: c.mint_tx_hash ? recipientByHash.get(c.mint_tx_hash) ?? null : null,
-        token_amount: c.token_amount,
-      })
-    }
-  }
-
-  if (kinds.includes("reading")) {
-    const { data, error } = await supabase
-      .from("readings")
-      .select("id, cooperative_id, status, tx_hash, kwh_injected, kwh_generated, kwh_self_consumed, prosumers(stellar_address)")
-      .or("tx_hash.not.is.null,status.eq.minted")
-      .order("created_at", { ascending: true })
-      .limit(limit)
-    if (error) throw new Error(`failed to load readings: ${error.message}`)
-
-    for (const r of data ?? []) {
-      const prosumer = (r as { prosumers?: { stellar_address?: string | null } | null }).prosumers
-      records.push({
-        kind: "reading",
-        id: r.id,
-        cooperative_id: r.cooperative_id,
-        status: r.status,
-        tx_hash: r.tx_hash,
-        expected_kwh: mintableKwh(r),
-        expected_contract: defaultContract,
-        expected_recipient:
-          (r.tx_hash ? recipientByHash.get(r.tx_hash) : undefined) ?? prosumer?.stellar_address ?? null,
-        token_amount: null,
-      })
-    }
+    records.push({
+      kind,
+      id: row.source_id ?? row.mint_log_id,
+      cooperative_id: row.cooperative_id,
+      status: row.source_status ?? "unknown",
+      tx_hash: row.tx_hash,
+      expected_kwh: row.expected_kwh ?? null,
+      expected_contract: row.token_contract_address || defaultContract,
+      expected_recipient: row.prosumer_address ?? null,
+      token_amount: row.token_amount ?? null,
+    })
   }
 
   return records
+}
+
+/**
+ * Load orphaned/mismatched mint_log rows reported by the view. These are rows
+ * whose source operation is missing, whose tx hash is duplicated, or whose
+ * cooperative/recipient does not match the source operation.
+ */
+export async function loadOrphans(supabase: SupabaseClient, limit = 500): Promise<OrphanReport[]> {
+  const { data, error } = await supabase
+    .from("mint_log_reconciliation")
+    .select("mint_log_id, tx_hash, cooperative_id, source_kind, source_id, integrity_issue")
+    .not("integrity_issue", "is", null)
+    .order("created_at", { ascending: true })
+    .limit(limit)
+  if (error) throw new Error(`failed to load orphaned mint_log rows: ${error.message}`)
+
+  return (data ?? []).map((row) => ({
+    mint_log_id: row.mint_log_id,
+    tx_hash: row.tx_hash ?? null,
+    cooperative_id: row.cooperative_id ?? null,
+    source_kind: row.source_kind ?? null,
+    source_id: row.source_id ?? null,
+    issue: row.integrity_issue,
+  }))
+}
+
+/**
+ * Load failed-attempt evidence that never produced a confirmed mint_log row.
+ * Failed attempts are preserved separately from confirmed mint history.
+ */
+export async function loadUnconfirmedAttempts(
+  supabase: SupabaseClient,
+  limit = 500
+): Promise<Array<{ attempt_id: string; tx_hash: string | null; source_kind: string | null; source_id: string | null; error: string | null }>> {
+  const { data, error } = await supabase
+    .from("mint_attempts")
+    .select("id, tx_hash, source_kind, source_id, error_message")
+    .eq("state", "failed")
+    .order("created_at", { ascending: true })
+    .limit(limit)
+  if (error) throw new Error(`failed to load mint_attempts: ${error.message}`)
+
+  return (data ?? []).map((row) => ({
+    attempt_id: row.id,
+    tx_hash: row.tx_hash ?? null,
+    source_kind: row.source_kind ?? null,
+    source_id: row.source_id ?? null,
+    error: row.error_message ?? null,
+  }))
 }
 
 /**
@@ -167,6 +207,7 @@ export async function runReconciliation(opts: RunOptions): Promise<RunReport> {
   const apply = opts.apply ?? false
   const actor = opts.actor ?? "reconciliation"
   const records = await loadMintRecords(opts.supabase, opts.defaultContract, opts.kinds, opts.limit)
+  const orphans = await loadOrphans(opts.supabase, opts.limit)
   const evidenceCache = new Map<string, TransactionEvidence>()
   const operations: OperationReport[] = []
 
@@ -190,8 +231,9 @@ export async function runReconciliation(opts: RunOptions): Promise<RunReport> {
 
   const summary: Record<string, number> = {}
   for (const op of operations) summary[op.verdict] = (summary[op.verdict] ?? 0) + 1
+  if (orphans.length > 0) summary.orphaned = orphans.length
 
-  return { mode: apply ? "apply" : "dry-run", operations, summary }
+  return { mode: apply ? "apply" : "dry-run", operations, orphans, summary }
 }
 
 /** Render a per-operation, operator-friendly line. */
@@ -208,3 +250,11 @@ export function formatOperation(op: OperationReport): string {
   if (op.needs_manual_review) lines.push(`    ACTION: manual review required — no automatic change`)
   return lines.join("\n")
 }
+
+/** Render an orphaned/mismatched mint_log row for operator review. */
+export function formatOrphan(orphan: OrphanReport): string {
+  return `[orphan] mint_log ${orphan.mint_log_id} tx=${orphan.tx_hash ?? "-"} source=${orphan.source_kind ?? "-"}:${orphan.source_id ?? "-"} — ${orphan.issue}`
+}
+</｜｜DSML｜｜ parameter>
+</｜｜DSML｜｜ invoke>
+</｜｜DSML｜｜ calls>
