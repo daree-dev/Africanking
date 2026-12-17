@@ -243,3 +243,8 @@ Operational runbook for the cooperative-management platform. Generation credits 
 ### RPO / RTO targets
 
 | Data class |
+
+## Handsoff notes
+
+<!-- handsoff-issue-270 -->
+- #270: [Roadmap] [CI] Add contract/API integration tests on a local or isolated network
