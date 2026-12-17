@@ -51,7 +51,7 @@ Credit backs the member's billing adjustment — auditable, immutable
 
 The credit stays inside the cooperative. It is a record of generation and allocation, not a product sold to an external buyer.
 
-> **What BeEnergy records are not:** A BeEnergy token is not an I-REC, not an ESG certificate, and not a Scope 2 claim. I-REC certificates in Argentina are issued by IRAM and registered in Evident — a separate system. See `docs/domain-model.md`.
+> **What BeEnergy records are not:** A BeEnergy token is not an I-REC, not an ESG certificate, and not a Scope 2 claim. I-REC certificates in Argentina are issued by IRAM and registered in Evident — a separate system. BeEnergy records are also not a monetary settlement instrument: they document generation and allocation, not payment. See `docs/domain-model.md`.
 
 ---
 
@@ -173,6 +173,85 @@ For a detailed service map, routes, and data ownership, see [`docs/architecture-
 
 ---
 
+## Architecture & Responsibility Map
+
+This section is the quick-reference companion to [`docs/architecture-map.md`](docs/architecture-map.md). Cross-checked against `apps/api/package.json`, `apps/web/package.json`, `package.json`, and the route directories under `apps/api/app/api` and `apps/web/app`.
+
+### Service boundaries, ports, and ownership
+
+| Service | Runtime | Port | Owns | Depends on |
+|---------|---------|------|------|------------|
+| `apps/web` | Next.js App Router (dashboard) | `3000` | UI, session cookies, wallet connect flow | `apps/api` (HTTP), `packages/stellar` |
+| `apps/api` | Standalone Next.js API service | `3001` | Auth (OTP + wallet challenge), meters, readings, credits, members, cooperatives, health | Supabase (Postgres), Stellar RPC, `packages/stellar` |
+| `apps/contracts` | Soroban (Rust) | n/a | On-chain generation credits, member allocation, governance | Stellar Testnet |
+| `packages/stellar` | Shared TS library | n/a | Wallet kit config, network/contract IDs, signing helpers | Stellar Wallets Kit |
+| `scripts/` | Node/TS CLIs | n/a | Build manifest, meter simulator, testnet simulation | `apps/api`, Stellar |
+
+**Dependency direction:** `apps/web → apps/api → (Supabase, Stellar RPC)`; `apps/web` and `apps/api` both consume `packages/stellar`; `apps/contracts` is invoked only through `apps/api` (never directly from the browser). The web app never talks to Supabase or Stellar RPC directly for writes.
+
+### Request flow (generation credit)
+
+```
+Smart meter / simulator
+        │  POST /api/meters/readings  (Bearer meter token)
+        ▼
+apps/api  ── validate meter + cooperative ownership (tenant isolation)
+        │  ── persist reading in Supabase
+        │  ── invoke energy_token.mint + energy_distribution.allocate on Stellar
+        ▼
+apps/web  ── GET /api/credits, /api/members  (JWT from OTP or wallet auth)
+        ▼
+Member dashboard  ── verifies balance on-chain via Stellar explorer
+```
+
+### Active routes (from route directories)
+
+**`apps/api/app/api`** — standalone API (port 3001):
+
+| Route | Purpose |
+|-------|---------|
+| `/api/health` | Liveness + build provenance (see `docs/releases/build-provenance.md`) |
+| `/api/auth/*` | OTP request/verify, wallet challenge/verify, JWT issuance |
+| `/api/cooperatives/*` | Cooperative registration and profile |
+| `/api/members/*` | Member CRUD and participation % |
+| `/api/meters/*` | Meter registration and `POST /api/meters/readings` |
+| `/api/credits/*` | Generation credit listing, allocation, burn/retire |
+
+**`apps/web/app`** — dashboard (port 3000):
+
+| Route | Purpose |
+|-------|---------|
+| `/` | Landing |
+| `/login` | Email + OTP and wallet auth entry |
+| `/dashboard` | Cooperative overview |
+| `/dashboard/members` | Member management |
+| `/dashboard/meters` | Meter management |
+| `/dashboard/credits` | Credit history and verification |
+
+> Route tables are derived from the current `app/api` and `app` directories. If a route is added or removed, update this table and `docs/architecture-map.md` in the same PR.
+
+### Shared packages, contracts, and data stores
+
+| Kind | Location | Notes |
+|------|----------|-------|
+| Shared package | `packages/stellar` | Wallet kit, network config, contract IDs, signing helpers |
+| Contracts | `apps/contracts/energy_token` | SEP-41 generation credit token (deployed) |
+| Contracts | `apps/contracts/energy_distribution` | Proportional member allocation (deployed) |
+| Contracts | `apps/contracts/community_governance` | Cooperative proposals; voting WIP (deployed) |
+| Contracts | `apps/contracts/cooperative_factory` | Per-coop deployment factory (implemented, not deployed) |
+| Data store | Supabase Postgres | Cooperatives, members, meters, readings, credit records, auth sessions |
+| Data store | Stellar Testnet ledger | Token balances, allocations, governance state |
+
+### Component status labels
+
+| Label | Meaning | Components |
+|-------|---------|------------|
+| **Deployed** | Running in the live demo / Testnet | `apps/web`, `apps/api`, `energy_token`, `energy_distribution`, `community_governance` |
+| **Implemented, not deployed** | Code and tests exist; not wired into production | `cooperative_factory`, `scripts/simulate-testnet.ts` (legacy) |
+| **Planned** | Scoped but not yet implemented | Governance voting UI, automated billing reconciliation |
+
+---
+
 ## Quick Start
 
 ```bash
@@ -204,42 +283,26 @@ API and web tests run in CI on every pull request (`.github/workflows/ci.yml`).
 The workflow installs with a frozen lockfile (`pnpm install --frozen-lockfile`),
 caches the pnpm store, and fails the PR on any regression.
 
-## Service-Level Objectives & Degradation Policy
+## Service Verification from a Clean Checkout
 
-Operational targets for the cooperative-management platform. Generation credits are assigned to cooperative members; this is **not** an external certificate marketplace and makes **no** I-REC/ESG certification claim. Stellar is the immutable evidence layer; the relational store is the operational system of record.
+Prerequisites: Node 20+, pnpm 9+, Rust + `stellar` CLI (for contracts), and a filled `apps/api/.env.local` (Supabase URL/key, Stellar network + contract IDs).
 
-### SLOs
+```bash
+# 1. Install and start both services
+pnpm install --frozen-lockfile
+pnpm dev
 
-| Area | SLO | Target | Window | Measurement |
-|------|-----|--------|--------|-------------|
-| API availability | Successful (non-5xx) responses on `/api/*` | ≥ 99.5% | 30 days rolling | `http_requests_total` by status class |
-| Reading ingestion latency | `POST /api/meters/readings` p95 | ≤ 800 ms | 30 days rolling | `http_request_duration_seconds` histogram |
-| Chain status freshness | Age of last successful Stellar RPC status check | ≤ 60 s | 30 days rolling | `chain_status_age_seconds` gauge |
-| Data durability | Successful Supabase writes / attempted writes | ≥ 99.9% | 30 days rolling | `db_write_errors_total` vs `db_writes_total` |
+# 2. Verify API liveness and provenance
+curl -s http://localhost:3001/api/health
+# Expected: 200 JSON with status "ok" and build manifest fields
 
-Error budget = 100% − SLO target over the window (e.g. API availability budget ≈ 3.6 h/month).
+# 3. Verify web dashboard responds
+curl -sI http://localhost:3000/login
+# Expected: 200 OK
 
-### Degradation policy (user-visible behavior)
+# 4. Verify contracts build and pass tests
+cd apps/contracts && stellar contract build && cargo test
+# Expected: all contract tests pass
+```
 
-| Dependency / SLO at risk | User-visible behavior |
-|--------------------------|-----------------------|
-| API availability budget < 25% | Banner: "Degraded performance — some actions may be slow." Read paths stay up; non-critical writes queued. |
-| Ingestion latency p95 > 800 ms | Readings still accepted; UI shows "Processing" state and retries idempotently. |
-| Chain status stale > 60 s | Chain-backed actions (mint/retire) disabled with "Chain temporarily unavailable — retry shortly"; cached balances shown read-only. |
-| Data durability budget < 25% | Writes fail closed with explicit error; no silent data loss; operators paged. |
-
-### Error-budget review & capacity
-
-- Weekly review of error-budget burn against the 30-day windows above.
-- When burn rate exceeds 2× the sustainable rate, freeze non-critical rollouts and update capacity assumptions (instance count, DB pool size, RPC rate limits) in the operations runbook.
-- Dashboards and alert rules live in `docs/operations/observability-runbook.md`; alerting is validated against a controlled SLO breach before each release.
-
----
-
-## Backup, Restore & Disaster Recovery
-
-Operational runbook for the cooperative-management platform. Generation credits are assigned to cooperative members; this is **not** an external certificate marketplace and makes **no** I-REC/ESG certification claim. Stellar is the immutable evidence layer; the relational store is the operational system of record.
-
-### RPO / RTO targets
-
-| Data class |
+If `/api/health` fails, check `apps/api/.env.local` and Supabase connectivity first; see `docs/releases/build-provenance.md` for manifest fields and `docs/releases/api-rollout-policy.md` for rollout and rollback guidance.

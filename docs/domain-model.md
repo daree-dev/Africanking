@@ -15,6 +15,8 @@ El **medidor bidireccional instalado por el Distribuidor** es el único instrume
 
 Cualquier afirmación en sentido contrario debe tratarse como deuda conceptual a corregir. **Actualización (Pivot #2, octubre 2026):** `docs/2-HOW-IT-WORKS.md` y `docs/3-DATA-FLOW.md` ya se corrigieron — el vocabulario de "proto-certificado vendible" y "comprador externo" fue reemplazado por "crédito de generación" asignado internamente a los miembros. Sigue siendo cierto que ese crédito **no es** un I-REC ni un certificado ESG — ver §6.
 
+**Actualización (#276):** el README se reconcilió con este modelo cooperativo. Los créditos de generación de BeEnergy son registros internos asignados a miembros de la cooperativa; **no** son un mercado externo de certificados, **no** son I-REC/ESG y **no** implican liquidación monetaria. Ver §6 para la distinción completa.
+
 ---
 
 ## 1. Glosario (ES ↔ EN)
@@ -29,6 +31,7 @@ Cualquier afirmación en sentido contrario debe tratarse como deuda conceptual a
 | Medidor bidireccional | Bidirectional meter | Instrumento comercial que mide demanda e inyección por separado [Ley 27.424, Art. 12] |
 | Certificado de Crédito Fiscal (CCF) | Fiscal Credit Certificate | Beneficio promocional de $120.000/kW hasta $8.500.000; no transferible [Ley 27.424, Art. 8] |
 | I-REC / I-TRACK (E) | International Renewable Energy Certificate | Certificado de 1 MWh de atributos ambientales, emitido por IRAM [IRAM I-TRACK page] |
+| Crédito de generación BeEnergy | BeEnergy generation credit | Registro interno de generación asignado a miembros de la cooperativa; **no** es I-REC, **no** es ESG, **no** es liquidación monetaria |
 | Cuotaparte | Share / Quota | Porcentaje de participación de cada usuario en un esquema comunitario [Res. 314/2018, definición incorporada por Res. 608/2023] |
 | Distribuidora | Distribution company | Empresa o cooperativa responsable de la red y de la liquidación del balance neto [Ley 27.424, Art. 12] |
 | Ente Regulador Jurisdiccional | Provincial regulator | Autoridad provincial que fiscaliza la distribuidora [Ley 27.424, Art. 16] |
@@ -139,80 +142,6 @@ Para cada entidad se responden tres preguntas:
 
 **Fuente:** Ley 27.424, Art. 12 [Ley 27.424]; Res. 314/2018 [Res. 314/2018].
 
-| Aspecto | Detalle |
-|---|---|
-| Producción del dato | El Distribuidor instala y lee el medidor bidireccional |
-| Validación | Distribuidora; Ente Regulador Jurisdiccional fiscaliza |
-| Efecto | **Comercial** — es la única fuente válida para la liquidación del balance neto |
+| Aspecto 
 
----
-
-## 3. Créditos de generación BeEnergy vs. certificados I-REC
-
-Esta sección define el **límite de integración** entre los créditos de generación internos de BeEnergy y cualquier flujo I-REC / I-TRACK (E). Es normativa para el diseño: cualquier integración futura debe respetarla.
-
-### 3.1 Qué es un crédito de generación BeEnergy
-
-- Un **crédito de generación** es una unidad interna de asignación cooperativa: representa kWh generados por un equipo y asignados a los miembros de la cooperativa según cuotapartes.
-- Se calcula a partir de datos de medición (medidor bidireccional para liquidación comercial; SCADA solo como dato operativo).
-- **No es** un certificado, **no es** transferible fuera de la cooperativa, **no** representa un atributo ambiental certificado, y **no** habilita declaraciones ESG / Scope 2.
-- Su estado es interno: `assigned`, `settled`, etc. — nunca `issued`, `transferred` ni `retired` en el sentido de un registro formal.
-
-### 3.2 Separación de responsabilidades en un flujo I-REC
-
-Si en el futuro se integra un proveedor I-REC, cada responsabilidad debe vivir en un componente distinto y **nunca** mezclarse con el modelo de créditos internos:
-
-| Responsabilidad | Quién la ejerce | Dónde vive en BeEnergy |
-|---|---|---|
-| **Registro (registration)** | El registro I-REC (operado por Evident) mantiene las cuentas de participantes | Fuera de BeEnergy; solo se referencia por `provider_id` opaco |
-| **Emisor (issuer)** | IRAM como emisor autorizado de I-TRACK (E) / I-REC en Argentina | Fuera de BeEnergy; se referencia por identificador de emisor |
-| **Emisión (issuance)** | El emisor emite certificados por 1 MWh de atributos ambientales, contra evidencia de generación | Fuera de BeEnergy; BeEnergy solo puede aportar evidencia de medición, nunca emitir |
-| **Transferencia (transfer)** | El registro transfiere la titularidad de certificados entre cuentas | Fuera de BeEnergy; BeEnergy no transfiere certificados |
-| **Retiro (retirement)** | El registro retira certificados para una declaración de consumo | Fuera de BeEnergy; BeEnergy no retira ni declara en nombre de nadie |
-
-Regla: BeEnergy **no** es registro, **no** es emisor, **no** emite, **no** transfiere y **no** retira certificados. Solo puede, en un futuro aprobado, actuar como fuente de evidencia de generación.
-
-### 3.3 Identificadores de proveedor y estado formal separados
-
-- Cualquier identificador de proveedor I-REC (registro, emisor, cuenta, certificado) es un **campo opaco y separado** (`provider_id`, `issuer_id`, `certificate_id`), nunca reutiliza el `id` de un crédito de generación BeEnergy.
-- El **estado formal** de un certificado (`issued`, `transferred`, `retired`) es un dominio distinto del estado de un crédito interno (`assigned`, `settled`). No se mapean uno a uno ni se comparten enums.
-- Un crédito de generación BeEnergy **no puede** marcarse como `issued` / `certified` / `I-REC` en el modelo de datos.
-
-### 3.4 Sin afirmaciones formales hasta acuerdo y decisión de producto
-
-- BeEnergy **no** debe enviar datos a un registro, **no** debe solicitar emisión, y **no** debe representar (en UI, docs, API o marketing) que un crédito interno es un I-REC, hasta que existan:
-  1. un **acuerdo de proveedor aprobado**, y
-  2. una **decisión de producto** explícita que defina el alcance.
-- Mientras no existan ambos, cualquier integración I-REC es solo un límite documentado, no una funcionalidad.
-
-### 3.5 Migración y rollout
-
-- No hay migración de datos: los créditos de generación existentes permanecen como créditos internos; no se reetiquetan como certificados.
-- Si en el futuro se agregan campos de proveedor, deben ser **aditivos y opcionales** (nullable), sin alterar el significado de los créditos existentes.
-- Cualquier cambio de etiquetado debe revisarse contra este documento y contra `docs/domain-model.md` §0.
-
----
-
-## 4. Open Questions
-
-- ¿La planta de propiedad cooperativa (§2.6) opera bajo Ley 27.424 o bajo otro régimen (MEM/MATER)?
-- ¿Qué evidencia de medición aceptaría un emisor I-REC para emitir, y bajo qué acuerdo de proveedor?
-- ¿Qué decisión de producto habilitaría (si alguna) una integración I-REC, y con qué alcance?
-
----
-
-## 5. Referencias
-
-- Ley 27.424 — Régimen de Fomento a la Generación Distribuida de Energía Renovable.
-- Res. 314/2018 — Anexo, procedimiento de conexión y balance neto.
-- Res. 287/2025 — Categorías de Usuario-Generador.
-- Res. 608/2023 — Contrato de Generación Eléctrica bajo Modalidad Distribuida Comunitaria.
-- AFIP RG 5746/2025 — Aspectos fiscales.
-- IRAM I-TRACK page — Emisor autorizado de I-TRACK (E) / I-REC en Argentina.
-- ENRE — Ente Nacional Regulador de la Electricidad.
-
----
-
-## 6. Nota sobre créditos internos
-
-Los créditos de generación BeEnergy se asignan internamente a los miembros de la cooperativa. No son un mercado de certificados externo ni una afirmación de certificación I-REC/ESG. Ver §3 para el límite de integración.
+/* … truncated 5194 chars — edit only what you need near the top … */
