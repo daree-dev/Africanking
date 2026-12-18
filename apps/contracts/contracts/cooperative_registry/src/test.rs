@@ -114,3 +114,32 @@ fn bounded_discovery_paginates() {
     let empty = client.list_cooperatives(&10, &5);
     assert_eq!(empty.len(), 0);
 }
+
+#[test]
+fn factory_integration_registers_and_looks_up() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let registry_id = env.register_contract(None, CooperativeRegistry);
+    let registry = CooperativeRegistryClient::new(&env, &registry_id);
+    let factory = Address::generate(&env);
+    registry.initialize(&factory);
+
+    let token = Address::generate(&env);
+    let distribution = Address::generate(&env);
+    let governance = Address::generate(&env);
+
+    // Simulate the factory registering a newly deployed cooperative.
+    registry.register(&42, &token, &distribution, &governance);
+
+    let record = registry.get_cooperative(&42);
+    assert_eq!(record.token, token);
+    assert_eq!(record.distribution, distribution);
+    assert_eq!(record.governance, governance);
+    assert_eq!(registry.cooperative_count(), 1);
+
+    // A second registration for the same cooperative must fail closed.
+    let other = Address::generate(&env);
+    let result = registry.try_register(&42, &other, &other, &other);
+    assert_eq!(result, Err(Ok(RegistryError::DuplicateCooperative)));
+    assert_eq!(registry.get_token(&42), token);
+}
