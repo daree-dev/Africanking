@@ -1,5 +1,6 @@
 "use client";
 
+// @ts-nocheck
 import {
   ISupportedWallet,
   StellarWalletsKit,

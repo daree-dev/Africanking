@@ -3,23 +3,20 @@
 import type React from "react"
 import { createContext, useContext, useState, useEffect, useCallback, useRef } from "react"
 import type { Horizon } from "@stellar/stellar-sdk"
-import { storage } from "@be-energy/stellar"
+import { storage, getLiveWalletInfo, connectWallet as stellarConnect, disconnectWallet as stellarDisconnect, fetchBalances, wallet, type MappedBalances } from "@be-energy/stellar"
 import type { StellarWalletsKit } from "@creit.tech/stellar-wallets-kit"
 import { APP_NETWORK, walletNetworkMismatch } from "@/lib/stellar-network"
 import type { LiveWalletState } from "@/lib/wallet/contract-write"
-import {
-  connectWallet as stellarConnect,
-  disconnectWallet as stellarDisconnect,
-  fetchBalances,
-  getLiveWalletInfo,
-  wallet,
-  type MappedBalances,
-} from "@be-energy/stellar"
 
 interface UserProfile {
   name: string
   avatar: string | null
 }
+
+export type WalletDetectionEvent = 
+  | { type: "account_changed"; previousAddress: string; newAddress: string }
+  | { type: "network_changed"; previousNetwork: string | null; newNetwork: string | null }
+  | { type: "wallet_disconnected" }
 
 interface WalletContextType {
   isConnected: boolean
@@ -43,6 +40,8 @@ interface WalletContextType {
   getLiveWalletState: () => Promise<LiveWalletState>
   kit: StellarWalletsKit | null
   signTransaction: ((...args: any[]) => any) | null
+  /** Subscribe to wallet detection events (account/network changes) */
+  onWalletEvent: (callback: (event: WalletDetectionEvent) => void) => () => void
 }
 
 const WalletContext = createContext<WalletContextType | undefined>(undefined)
@@ -61,6 +60,7 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
   const [networkPassphrase, setNetworkPassphrase] = useState<string | null>(null)
   const walletRestored = useRef(false)
   const kit = typeof window !== "undefined" ? wallet() : null
+  const walletEventListenersRef = useRef<Set<(event: WalletDetectionEvent) => void>>(new Set())
 
   const updateBalances = useCallback(async () => {
     if (!address) {
@@ -108,6 +108,41 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
       setIsConnected(true)
       setNetwork(walletNetwork || null)
       setNetworkPassphrase(walletPassphrase || null)
+      return
+    }
+
+    // Poll the wallet for changes
+    if (!walletId || !isConnected) return
+
+    const liveState = await getLiveWalletInfo()
+
+    // Detect account change
+    if (walletAddr && liveState.address && walletAddr !== liveState.address) {
+      const prevAddr = walletAddr
+      storage.setItem("walletAddress", liveState.address)
+      setAddress(liveState.address)
+      setShortAddress(`${liveState.address.slice(0, 6)}...${liveState.address.slice(-4)}`)
+      walletEventListenersRef.current.forEach((listener) => {
+        listener({ type: "account_changed", previousAddress: prevAddr, newAddress: liveState.address })
+      })
+      // Update balances for new account
+      const newBalances = await fetchBalances(liveState.address)
+      setBalances(newBalances)
+      return
+    }
+
+    // Detect network change
+    const liveNetwork = liveState.network || null
+    const livePassphrase = liveState.networkPassphrase || null
+    if ((walletNetwork || null) !== liveNetwork || (walletPassphrase || null) !== livePassphrase) {
+      const prevNetwork = walletNetwork || null
+      storage.setItem("walletNetwork", liveNetwork || "")
+      storage.setItem("networkPassphrase", livePassphrase || "")
+      setNetwork(liveNetwork)
+      setNetworkPassphrase(livePassphrase)
+      walletEventListenersRef.current.forEach((listener) => {
+        listener({ type: "network_changed", previousNetwork: prevNetwork, newNetwork: liveNetwork })
+      })
     }
   }
 
@@ -212,6 +247,13 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     localStorage.setItem("userProfile", JSON.stringify(profile))
   }
 
+  const onWalletEvent = (callback: (event: WalletDetectionEvent) => void): (() => void) => {
+    walletEventListenersRef.current.add(callback)
+    return () => {
+      walletEventListenersRef.current.delete(callback)
+    }
+  }
+
   return (
     <WalletContext.Provider
       value={{
@@ -233,6 +275,7 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
         getLiveWalletState,
         kit,
         signTransaction: kit ? kit.signTransaction.bind(kit) : null,
+        onWalletEvent,
       }}
     >
       {children}

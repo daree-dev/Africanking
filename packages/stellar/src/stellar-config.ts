@@ -1,5 +1,3 @@
-import { WalletNetwork } from "@creit.tech/stellar-wallets-kit";
-
 export type NetworkType = "mainnet" | "testnet" | "futurenet" | "custom";
 
 export interface Network {
@@ -9,6 +7,15 @@ export interface Network {
   rpcUrl: string;
   horizonUrl: string;
 }
+
+// WalletNetwork enum values from @creit.tech/stellar-wallets-kit
+// Copied here to avoid dep in TypeScript build
+const WalletNetworkLocal = {
+  PUBLIC: "Public Global Stellar Network ; September 2015",
+  TESTNET: "Test SDF Network ; September 2015",
+  FUTURENET: "Test SDF Future Network ; October 2022",
+  STANDALONE: "Standalone Network ; February 2017",
+};
 
 // Next.js only inlines NEXT_PUBLIC_* values for literal `process.env.X`
 // access, so a dynamic `process.env[key]` is always undefined in the browser.
@@ -31,13 +38,13 @@ export const stellarNetwork = getEnvVar("NEXT_PUBLIC_STELLAR_NETWORK", "TESTNET"
 const passphraseForNetwork = (network: string): string => {
   switch (network) {
     case "PUBLIC":
-      return WalletNetwork.PUBLIC;
+      return WalletNetworkLocal.PUBLIC;
     case "FUTURENET":
-      return WalletNetwork.FUTURENET;
+      return WalletNetworkLocal.FUTURENET;
     case "LOCAL":
-      return WalletNetwork.STANDALONE;
+      return WalletNetworkLocal.STANDALONE;
     default:
-      return WalletNetwork.TESTNET;
+      return WalletNetworkLocal.TESTNET;
   }
 };
 
