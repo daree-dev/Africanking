@@ -74,3 +74,6 @@ After deployment, verify all registry pointers resolve to the recorded contract 
 
 <!-- handsoff-issue-199 -->
 - #199: [Roadmap] [Data] Add database-enforced uniqueness for meter and event identities
+
+<!-- handsoff-issue-190 -->
+- #190: [Roadmap] [API] Secure and scope administrative statistics endpoints
