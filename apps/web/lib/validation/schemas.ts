@@ -1,9 +1,58 @@
 import { z } from "zod"
+import {
+  DEFAULT_FUTURE_SKEW_SECONDS,
+  MAX_ENERGY_SUBUNITS,
+  MAX_INTERVAL_MINUTES,
+  MIN_INTERVAL_MINUTES,
+  parseEnergyToSubunits,
+  parseTimestampWithOffset,
+  validateIntervalBounds,
+} from "@/lib/energy/validation"
 
 // Stellar address: starts with G, 56 chars total
 const stellarAddress = z.string().regex(/^G[A-Z2-7]{55}$/, "Invalid Stellar address")
 
 const uuid = z.string().uuid()
+
+/**
+ * Canonical energy quantity: a nonnegative number expressed in kWh with at
+ * most 6 decimal places (1 subunit = 1e-6 kWh). Values that cannot be
+ * represented exactly are rejected rather than silently rounded.
+ */
+const energyKwh = z.number().finite().nonnegative({
+  message: "Energy values must be nonnegative",
+}).superRefine((value, ctx) => {
+  const parsed = parseEnergyToSubunits(value)
+  if (!parsed.ok) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: parsed.error })
+    return
+  }
+  if (parsed.subunits > MAX_ENERGY_SUBUNITS) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: `Energy value exceeds maximum supported quantity (${MAX_ENERGY_SUBUNITS} subunits)`,
+    })
+  }
+})
+
+/**
+ * ISO 8601 timestamp that must carry an explicit UTC offset (or Z).
+ * Naive local timestamps are rejected because they cannot be normalized
+ * without guessing a time zone.
+ */
+const offsetTimestamp = z.string().superRefine((value, ctx) => {
+  const parsed = parseTimestampWithOffset(value)
+  if (!parsed.ok) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: parsed.error })
+  }
+})
+
+const intervalMinutes = z.number().int().superRefine((value, ctx) => {
+  const result = validateIntervalBounds(value)
+  if (!result.ok) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: result.error })
+  }
+})
 
 // Auth
 export const challengeSchema = z.object({
@@ -63,18 +112,27 @@ export const createMeterSchema = z.object({
 export const createReadingSchema = z.object({
   stellar_address: stellarAddress.optional(),
   meter_id: uuid.optional(),
-  kwh_injected: z.number().positive().lt(1000).optional(),
-  kwh_generated: z.number().positive().lt(1000).optional(),
-  kwh_consumed: z.number().min(0).optional(),
-  kwh_self_consumed: z.number().min(0).optional(),
+  kwh_injected: energyKwh.optional(),
+  kwh_generated: energyKwh.optional(),
+  kwh_consumed: energyKwh.optional(),
+  kwh_self_consumed: energyKwh.optional(),
   reading_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "reading_date must be YYYY-MM-DD").optional(),
   /**
    * ISO 8601 with timezone offset. The API normalizes to UTC; the original
    * offset is preserved in reading_timestamp_source for traceability.
    */
-  reading_timestamp: z.string().optional(),
-  power_watts: z.number().min(0).optional(),
-  interval_minutes: z.number().int().positive().default(15),
+  reading_timestamp: offsetTimestamp.optional(),
+  /**
+   * Original source timestamp string as emitted by the device, retained for
+   * traceability alongside the normalized UTC value.
+   */
+  reading_timestamp_source: z.string().max(200).optional(),
+  /** Original UTC offset (e.g. "-03:00") captured from the source timestamp. */
+  reading_timestamp_offset: z.string().max(16).optional(),
+  /** Reason recorded when a reading is quarantined instead of accepted. */
+  quarantine_reason: z.string().max(500).optional(),
+  power_watts: z.number().finite().nonnegative({ message: "power_watts must be nonnegative" }).optional(),
+  interval_minutes: intervalMinutes.default(15),
   cooperative_id: uuid.optional(),
 }).refine(
   (d) => d.stellar_address || d.meter_id,
@@ -100,6 +158,19 @@ export const createReadingSchema = z.object({
       message: "kwh_self_consumed cannot exceed kwh_generated",
     })
   }
+
+  if (d.reading_timestamp) {
+    const parsed = parseTimestampWithOffset(d.reading_timestamp)
+    if (parsed.ok) {
+      const skewMs = DEFAULT_FUTURE_SKEW_SECONDS * 1000
+      if (parsed.utc.getTime() > Date.now() + skewMs) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `reading_timestamp must not be in the future (tolerance ${DEFAULT_FUTURE_SKEW_SECONDS}s)`,
+        })
+      }
+    }
+  }
 })
 
 // ---- Versioned meter ingestion contract (issue #11) ----------------------
@@ -120,20 +191,26 @@ const meterIngestionVersion = z.enum(SUPPORTED_METER_INGESTION_VERSIONS, {
 
 /** V1 reading — original fields, backward-compatible */
 const meterReadingV1 = z.object({
-  kwh_injected: z.number().positive().lt(1000).optional(),
-  kwh_generated: z.number().positive().lt(1000).optional(),
+  kwh_injected: energyKwh.optional(),
+  kwh_generated: energyKwh.optional(),
   /**
    * ISO 8601 timestamp with timezone offset (e.g. "2025-06-01T12:00:00-03:00").
    * The API will normalize this to UTC and store the original offset for traceability.
    */
-  reading_timestamp: z.string().optional(),
+  reading_timestamp: offsetTimestamp.optional(),
+  /** Original source timestamp string retained for traceability. */
+  reading_timestamp_source: z.string().max(200).optional(),
+  /** Original UTC offset captured from the source timestamp. */
+  reading_timestamp_offset: z.string().max(16).optional(),
+  /** Reason recorded when a reading is quarantined instead of accepted. */
+  quarantine_reason: z.string().max(500).optional(),
   /**
    * Calendar date in YYYY-MM-DD format for daily summaries.
    */
   reading_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "reading_date must be YYYY-MM-DD").optional(),
-  power_watts: z.number().min(0).optional(),
-  interval_minutes: z.number().int().positive().optional(),
-  kwh_self_consumed: z.number().min(0).optional(),
+  power_watts: z.number().finite().nonnegative({ message: "power_watts must be nonnegative" }).optional(),
+  interval_minutes: intervalMinutes.optional(),
+  kwh_self_consumed: energyKwh.optional(),
 }).superRefine((d, ctx) => {
   if (d.kwh_injected == null && d.kwh_generated == null) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: "kwh_injected or kwh_generated required" })
@@ -149,24 +226,33 @@ const meterReadingV1 = z.object({
     })
   }
 
-  if (d.reading_timestamp) {
-    const ts = new Date(d.reading_timestamp)
-    if (isNaN(ts.getTime())) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "reading_timestamp is not a valid ISO 8601 datetime",
-      })
-    } else if (ts > new Date()) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "reading_timestamp must not be in the future",
-      })
+  if (d.interval_minutes != null) {
+    const bounds = validateIntervalBounds(d.interval_minutes)
+    if (!bounds.ok) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: bounds.error })
     }
   }
-})
+
+  if (d.reading_timestamp) {
+    const parsed = parseTimestampWithOffset(d.reading_timestamp)
+    if (!parsed.ok) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: parsed.error })
+    } else {
+      const skewMs = DEFAULT_FUTURE_SKEW_SECONDS * 1000
+      if (parsed.utc.getTime() > Date.now() + skewMs) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `reading_timestamp must not be in the future (tolerance ${DEFAULT_FUTURE_SKEW_SECONDS}s)`,
+        })
+      }
+    }
+  }
+}
+
+const meterReadingV1 = meterReadingV1Base.superRefine(validateMeterReading)
 
 /** V2 reading — adds stable source identity for idempotency */
-const meterReadingV2 = meterReadingV1.extend({
+const meterReadingV2 = meterReadingV1Base.extend({
   /**
    * Stable event ID emitted by the device or HES/MDM.
    * Used as the idempotency key alongside meter_id + interval.
@@ -178,7 +264,13 @@ const meterReadingV2 = meterReadingV1.extend({
    * Stored verbatim for audit; not used in business logic.
    */
   source_metadata: z.record(z.unknown()).optional(),
-})
+}).superRefine(validateMeterReading)
+
+// Re-exported bounds for callers that need to surface them in errors/UI.
+export const READING_INTERVAL_BOUNDS = {
+  min: MIN_INTERVAL_MINUTES,
+  max: MAX_INTERVAL_MINUTES,
+} as const
 
 /** V1 bulk ingestion envelope */
 export const bulkMeterReadingsSchemaV1 = z.object({

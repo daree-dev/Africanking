@@ -43,3 +43,52 @@ Representative mutation routes should be tested for:
 - missing token → rejected
 - invalid token → rejected
 - hostile (cross-site) origin → rejected before any write
+
+## Row-level security (RLS) for tenant tables
+
+Every tenant-scoped table is protected by Postgres row-level security. The policy set defined in `scripts/setup-rls.ts` is an auditable deployment invariant, not an optional one-time script: migrations enable RLS on each tenant table, and deployment checks fail when a tenant table lacks an expected policy.
+
+### Policy inventory and least-privilege access paths
+
+Each tenant table has explicit policies per access path. Policies are default-deny: with RLS enabled and no matching policy, no rows are visible or writable.
+
+| Access path | Identity | Select | Insert / Update / Delete |
+| --- | --- | --- | --- |
+| Anonymous | `anon` | None on tenant tables | None |
+| Authenticated member | `authenticated` (member of the tenant) | Rows where the tenant id matches the member's tenant | Writes only on rows where the tenant id matches the member's tenant and the member's role permits the operation |
+| Cooperative admin | `authenticated` (admin of the tenant) | Rows where the tenant id matches the admin's tenant | Writes on rows where the tenant id matches the admin's tenant |
+| Server-only code | `service_role` | Bypasses RLS | Bypasses RLS |
+
+Tenant boundaries are enforced in the database itself: policies compare the row's tenant id against the caller's tenant claim, so cross-tenant reads and writes are rejected even if application code is wrong. Generation credits are assigned to cooperative members; no policy grants access to an external certificate marketplace or implies I-REC/ESG certification.
+
+### Deployment check
+
+The deployment check enumerates every tenant table and verifies that:
+
+1. RLS is enabled on the table.
+2. The expected policies (select and write, per access path above) exist.
+
+If any tenant table is missing RLS or an expected policy, the check fails and deployment must not proceed. Run the check as part of the migration/deploy pipeline and in CI so drift is caught before release.
+
+### Service-role usage
+
+The `service_role` key bypasses RLS and must be treated as a server-only secret:
+
+- It is only read in server-side code (API routes, server actions, background jobs) from server-only environment variables.
+- It is never exposed to browser bundles; do not prefix it with a public/client env prefix and do not pass it to client components.
+- Client and member-facing requests use the `anon` or `authenticated` identities so RLS applies.
+
+### Rollout, migration, and rollback
+
+- Migrations are ordered and additive: enable RLS and create policies before relying on them, and backfill any rows missing a tenant id before enabling strict policies.
+- Existing data is preserved; enabling RLS does not modify rows. Verify existing rows carry the expected tenant id so they remain visible to their tenant.
+- Rollback: policies can be dropped and RLS disabled per table in a reverse migration if a regression is found, but doing so removes tenant isolation — treat it as an emergency-only step and re-apply promptly.
+
+### Validation
+
+Policy tests exercise the following identities against tenant tables:
+
+- `anon` → no access to tenant rows
+- authenticated member → can read/write only their own tenant's rows; cross-tenant access rejected
+- cooperative admin → can read/write their own tenant's rows; cross-tenant access rejected
+- `service_role` → server-only access, verified not present in browser bundles

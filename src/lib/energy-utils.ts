@@ -85,6 +85,120 @@ export function fromContractSubunits(subunits: bigint): string {
   return formatEnergyAmount(subunits);
 }
 
+/**
+ * Tolerance policy for capacity/interval-derived bounds.
+ *
+ * All energy amounts are exact integer subunits, so there is no floating-point
+ * drift to absorb. The only tolerated discrepancy is a single subunit
+ * (1e-7 kWh) to accommodate upstream meters that report one extra fractional
+ * digit and are truncated at ingestion. Anything larger is rejected.
+ */
+export const ENERGY_BOUND_TOLERANCE_SUBUNITS = 1n;
+
+export type EnergyValidationErrorCode =
+  | 'invalid'
+  | 'precision'
+  | 'overflow'
+  | 'negative'
+  | 'exceeds_capacity'
+  | 'exceeds_interval_bound';
+
+export type EnergyValidationResult =
+  | { ok: true; subunits: bigint }
+  | { ok: false; code: EnergyValidationErrorCode; message: string };
+
+function parseFailureToValidation(
+  reason: 'invalid' | 'precision' | 'overflow',
+): EnergyValidationResult {
+  const messages: Record<typeof reason, string> = {
+    invalid: 'Energy amount is not a valid decimal string.',
+    precision: `Energy amount has more than ${ENERGY_DECIMALS} fractional digits.`,
+    overflow: 'Energy amount exceeds the maximum representable value.',
+  };
+  return { ok: false, code: reason, message: messages[reason] };
+}
+
+/**
+ * Validate a nonnegative energy amount and return exact subunits.
+ * Negative values, malformed strings, excess precision and overflow are
+ * reported explicitly; nothing is rounded or clamped.
+ */
+export function validateNonnegativeEnergy(value: string): EnergyValidationResult {
+  const parsed = parseEnergyAmount(value);
+  if (!parsed.ok) return parseFailureToValidation(parsed.reason);
+  if (parsed.subunits < 0n) {
+    return {
+      ok: false,
+      code: 'negative',
+      message: 'Energy amount must not be negative.',
+    };
+  }
+  return { ok: true, subunits: parsed.subunits };
+}
+
+/**
+ * Validate a nonnegative capacity value (e.g. kW or kWh per interval) and
+ * return exact subunits.
+ */
+export function validateCapacity(value: string): EnergyValidationResult {
+  const result = validateNonnegativeEnergy(value);
+  if (!result.ok) return result;
+  return result;
+}
+
+/**
+ * Validate an energy amount against a capacity limit expressed in the same
+ * units, applying ENERGY_BOUND_TOLERANCE_SUBUNITS. Values above the limit plus
+ * tolerance are rejected rather than clamped.
+ */
+export function validateEnergyWithinCapacity(
+  energy: string,
+  capacity: string,
+): EnergyValidationResult {
+  const energyResult = validateNonnegativeEnergy(energy);
+  if (!energyResult.ok) return energyResult;
+  const capacityResult = validateNonnegativeEnergy(capacity);
+  if (!capacityResult.ok) return capacityResult;
+
+  if (energyResult.subunits > capacityResult.subunits + ENERGY_BOUND_TOLERANCE_SUBUNITS) {
+    return {
+      ok: false,
+      code: 'exceeds_capacity',
+      message: 'Energy amount exceeds the declared capacity.',
+    };
+  }
+  return { ok: true, subunits: energyResult.subunits };
+}
+
+/**
+ * Validate an energy amount against a capacity and an interval duration in
+ * hours (decimal string, exact subunits). The derived bound is
+ * capacity * intervalHours, with ENERGY_BOUND_TOLERANCE_SUBUNITS applied.
+ */
+export function validateEnergyWithinIntervalBound(
+  energy: string,
+  capacity: string,
+  intervalHours: string,
+): EnergyValidationResult {
+  const energyResult = validateNonnegativeEnergy(energy);
+  if (!energyResult.ok) return energyResult;
+  const capacityResult = validateNonnegativeEnergy(capacity);
+  if (!capacityResult.ok) return capacityResult;
+  const hoursResult = validateNonnegativeEnergy(intervalHours);
+  if (!hoursResult.ok) return hoursResult;
+
+  // capacity (subunits) * hours (subunits) / ENERGY_SCALE -> subunits
+  const bound = (capacityResult.subunits * hoursResult.subunits) / ENERGY_SCALE;
+  if (energyResult.subunits > bound + ENERGY_BOUND_TOLERANCE_SUBUNITS) {
+    return {
+      ok: false,
+      code: 'exceeds_interval_bound',
+      message: 'Energy amount exceeds capacity for the reporting interval.',
+    };
+  }
+  return { ok: true, subunits: energyResult.subunits };
+}
+
 export type EnergyRiskReport = {
   total: number;
   invalid: number;

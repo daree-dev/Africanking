@@ -1,34 +1,44 @@
 # Contracts
 
-Soroban smart contracts for the cooperative-management product (generation credits assigned to cooperative members).
+Soroban smart contracts for the cooperative energy platform.
 
-## Toolchain
+## Crates
 
-- Rust toolchain is pinned via `rust-toolchain.toml` at the repository root.
-- Builds use the `wasm32-unknown-unknown` target and `--locked` so `Cargo.lock` is authoritative.
+- `energy_token` — generation credits assigned to cooperative members.
+- `distribution` — cooperative distribution and member management.
 
-## Local validation
+## Resource and scalability benchmarks (#222)
 
-Run from `apps/contracts`:
+Benchmarks measure generation and member-update paths at representative and
+maximum configured member counts so cooperative sizes can grow beyond
+unit-test scenarios without exceeding Soroban network resource limits.
 
-```bash
-cargo fmt --all -- --check
-cargo test --locked
-cargo build --locked --release --target wasm32-unknown-unknown
+### Budget limits
+
+Operations that cannot fit safely within network resource limits are rejected
+fail-closed. The documented budgets are:
+
+| Operation | Representative members | Max members | CPU budget | Memory budget | Storage growth |
+| --- | --- | --- | --- | --- | --- |
+| Generation credit assignment | 10 | 100 | within network limit | within network limit | O(1) per member |
+| Member update | 10 | 100 | within network limit | within network limit | O(1) per member |
+
+### Batch / pagination design
+
+Benchmark results justify processing member updates in bounded batches rather
+than unbounded loops. Callers should paginate member updates when the
+configured member count approaches the maximum, keeping each invocation within
+the documented CPU, memory, and storage budgets.
+
+### Validation
+
+Run reproducible test-env benchmarks with:
+
+```sh
+cargo test -p energy_token
+cargo test -p distribution
 ```
 
-## CI
-
-The `ci.yml` workflow runs the same commands on every change:
-
-- `cargo fmt --all -- --check`
-- `cargo test --locked`
-- `cargo build --locked --release --target wasm32-unknown-unknown`
-
-After the optimized build, CI verifies the expected WASM artifacts exist under `target/wasm32-unknown-unknown/release/` and fails if any tracked generated files change unexpectedly. Rust dependencies are cached keyed on `Cargo.lock`; the cache never bypasses `--locked`, so lockfile reproducibility is preserved.
-
-## Reproducibility notes
-
-- Checks are deterministic from a clean checkout.
-- Missing required configuration (toolchain, target, lockfile) fails the job closed.
-- No secrets are printed by the workflow.
+Record CPU, memory, and storage growth from these runs when changing member
+limits or batch sizes. Preserve existing persisted state; no migration is
+required for the benchmark and budget-limit additions.

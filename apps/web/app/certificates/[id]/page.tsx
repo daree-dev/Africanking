@@ -20,6 +20,7 @@ import {
   Building2,
   Calendar,
   Hash,
+  Lock,
 } from "lucide-react"
 import { getStellarExpertUrl } from "@/lib/utils"
 
@@ -93,7 +94,7 @@ export default function CertificateDetailPage() {
         }
         if (!res.ok) {
           const data = await res.json()
-          throw new Error(data.error || "Failed to fetch certificate")
+          throw new Error(data.error || "Failed to fetch generation credit")
         }
         const data = await res.json()
         setCert(data)
@@ -145,7 +146,7 @@ export default function CertificateDetailPage() {
           <div className="p-4 md:p-6 space-y-6">
             <Card>
               <CardContent className="py-12 text-center">
-                <p className="text-destructive">{error || "Certificate not found"}</p>
+                <p className="text-destructive">{error || "Generation credit not found"}</p>
                 <Button variant="outline" className="mt-4" onClick={() => router.push("/certificates")}>
                   {t("certificates.detail.backToList")}
                 </Button>
@@ -156,6 +157,8 @@ export default function CertificateDetailPage() {
       </div>
     )
   }
+
+  const isLegacyRetired = cert.status === "retired" && cert.retirement !== null
 
   return (
     <div className="min-h-screen bg-background">
@@ -189,6 +192,18 @@ export default function CertificateDetailPage() {
               )}
             </Button>
           </div>
+
+          {isLegacyRetired && (
+            <div
+              role="note"
+              className="flex items-start gap-2 rounded-md border border-muted-foreground/30 bg-muted/50 p-3 text-sm text-muted-foreground"
+            >
+              <Lock className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
+              <span>
+                Legacy record — this generation credit was retired under the previous buyer workflow and is shown read-only for historical reference.
+              </span>
+            </div>
+          )}
 
           {/* Main Detail Card */}
           <Card>
@@ -246,92 +261,56 @@ export default function CertificateDetailPage() {
                   </p>
                 </div>
 
-                {cert.location && (
+                {cert.retirement && (
                   <div className="space-y-1 md:col-span-2">
-                    <p className="text-sm text-muted-foreground">Ubicación</p>
-                    <p className="font-medium">{cert.location}</p>
+                    <p className="text-sm text-muted-foreground">
+                      {isLegacyRetired ? "Legacy retirement record" : "Member allocation"}
+                    </p>
+                    <p className="font-medium">
+                      {cert.retirement.buyer_name || cert.retirement.buyer_address}
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      {purposeLabels[cert.retirement.buyer_purpose] || cert.retirement.buyer_purpose}
+                      {" · "}
+                      {cert.retirement.kwh_retired.toLocaleString()} kWh
+                      {" · "}
+                      {formatDate(cert.retirement.retired_at)}
+                    </p>
                   </div>
                 )}
-              </div>
 
-              <Separator />
+                {cert.mint_tx_hash && (
+                  <div className="space-y-1 md:col-span-2">
+                    <p className="text-sm text-muted-foreground">Mint transaction</p>
+                    <a
+                      href={getStellarExpertUrl(cert.mint_tx_hash)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-mono text-xs text-energy-green hover:underline"
+                    >
+                      {cert.mint_tx_hash.slice(0, 12)}…{cert.mint_tx_hash.slice(-8)}
+                      <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                    </a>
+                  </div>
+                )}
 
-              {/* Mint Transaction */}
-              <div className="space-y-2">
-                <p className="text-sm font-medium text-muted-foreground">{t("certificates.detail.mintTransaction")}</p>
-                {cert.mint_tx_hash ? (
-                  <a
-                    href={getStellarExpertUrl(cert.mint_tx_hash)}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-2 text-sm font-mono text-web3-purple hover:text-web3-purple/80 transition-colors break-all"
-                  >
-                    {cert.mint_tx_hash}
-                    <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                  </a>
-                ) : (
-                  <p className="text-sm text-muted-foreground">—</p>
+                {cert.retirement?.burn_tx_hash && (
+                  <div className="space-y-1 md:col-span-2">
+                    <p className="text-sm text-muted-foreground">Allocation transaction</p>
+                    <a
+                      href={getStellarExpertUrl(cert.retirement.burn_tx_hash)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-mono text-xs text-energy-green hover:underline"
+                    >
+                      {cert.retirement.burn_tx_hash.slice(0, 12)}…{cert.retirement.burn_tx_hash.slice(-8)}
+                      <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                    </a>
+                  </div>
                 )}
               </div>
             </CardContent>
           </Card>
-
-          {/* Retirement Section */}
-          {cert.status === "retired" && cert.retirement && (
-            <Card className="border-solar-orange/20">
-              <CardContent className="p-6 space-y-4">
-                <h2 className="text-lg font-semibold flex items-center gap-2">
-                  <Award className="w-5 h-5 text-solar-orange" />
-                  {t("certificates.retirement")}
-                </h2>
-
-                <Separator />
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div className="space-y-1">
-                    <p className="text-sm text-muted-foreground">{t("certificates.buyer")}</p>
-                    <p className="font-medium">{cert.retirement.buyer_name || cert.retirement.buyer_address}</p>
-                    {cert.retirement.buyer_name && (
-                      <p className="text-xs text-muted-foreground font-mono truncate">
-                        {cert.retirement.buyer_address}
-                      </p>
-                    )}
-                  </div>
-
-                  <div className="space-y-1">
-                    <p className="text-sm text-muted-foreground">{t("certificates.purpose")}</p>
-                    <p className="font-medium">{purposeLabels[cert.retirement.buyer_purpose] || cert.retirement.buyer_purpose}</p>
-                  </div>
-
-                  <div className="space-y-1">
-                    <p className="text-sm text-muted-foreground">{t("certificates.stats.retired")}</p>
-                    <p className="font-medium">{cert.retirement.kwh_retired.toLocaleString()} kWh</p>
-                  </div>
-
-                  <div className="space-y-1">
-                    <p className="text-sm text-muted-foreground">{t("certificates.detail.retireTransaction")}</p>
-                    {cert.retirement.burn_tx_hash ? (
-                      <a
-                        href={getStellarExpertUrl(cert.retirement.burn_tx_hash)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-2 text-sm font-mono text-web3-purple hover:text-web3-purple/80 transition-colors break-all"
-                      >
-                        {cert.retirement.burn_tx_hash}
-                        <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                      </a>
-                    ) : (
-                      <p className="text-sm text-muted-foreground">—</p>
-                    )}
-                  </div>
-                </div>
-
-                <div className="text-xs text-muted-foreground">
-                  {t("certificates.detail.retiredBy")}: {formatDate(cert.retirement.retired_at)}
-                </div>
-              </CardContent>
-            </Card>
-          )}
         </div>
       </main>
     </div>

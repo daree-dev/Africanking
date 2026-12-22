@@ -152,6 +152,166 @@ export function computeAllocations(params: {
   return allocations
 }
 
+/**
+ * Issue #204 — Referential integrity for mint operations and transaction evidence.
+ *
+ * A mint log must always identify the logical source operation (the reading,
+ * allocation, or credit operation that produced the mintable credit) and the
+ * Stellar transaction that confirms it.  Failed mint attempts are recorded as
+ * separate evidence rows and never share the confirmed-mint transaction hash
+ * namespace.
+ */
+
+/** The kind of logical source operation a mint record must reference. */
+export type MintSourceOperationType = "reading" | "allocation" | "credit"
+
+export interface MintSourceOperationRef {
+  type: MintSourceOperationType
+  /** Primary key of the referenced reading / allocation / credit row. */
+  id: string
+  /** Tenant (cooperative) that owns the referenced operation. */
+  cooperative_id: string
+}
+
+export interface MintLogRecord {
+  id: string
+  cooperative_id: string
+  source_operation: MintSourceOperationRef
+  /** Stellar transaction hash that confirmed the mint. */
+  transaction_hash: string
+  /** Confirmed mint history only; failed attempts live in MintAttemptEvidence. */
+  status: "confirmed"
+  minted_at: string
+}
+
+export interface MintAttemptEvidence {
+  id: string
+  cooperative_id: string
+  source_operation: MintSourceOperationRef
+  /** Hash of the attempted (unconfirmed) transaction, if one was submitted. */
+  attempted_transaction_hash: string | null
+  failure_reason: string
+  attempted_at: string
+}
+
+const SOURCE_OPERATION_TYPES: readonly MintSourceOperationType[] = [
+  "reading",
+  "allocation",
+  "credit",
+]
+
+/**
+ * Validates that a mint record references a well-formed source operation.
+ * Throws when the reference is missing, malformed, or crosses tenant
+ * boundaries (the referenced operation must belong to the same cooperative).
+ */
+export function assertValidMintSourceOperation(
+  ref: MintSourceOperationRef | null | undefined,
+  cooperativeId: string
+): void {
+  if (!ref) {
+    throw new CreditLifecycleError(
+      "Mint record must reference a reading, allocation, or credit operation."
+    )
+  }
+  if (!SOURCE_OPERATION_TYPES.includes(ref.type)) {
+    throw new CreditLifecycleError(
+      `Invalid mint source operation type: "${String(ref.type)}". ` +
+        `Expected one of: [${SOURCE_OPERATION_TYPES.join(", ")}].`
+    )
+  }
+  if (typeof ref.id !== "string" || ref.id.trim().length === 0) {
+    throw new CreditLifecycleError(
+      "Mint source operation reference must include a non-empty operation id."
+    )
+  }
+  if (ref.cooperative_id !== cooperativeId) {
+    throw new CreditLifecycleError(
+      `Cross-tenant mint source reference: operation belongs to cooperative ` +
+        `"${ref.cooperative_id}" but mint record belongs to "${cooperativeId}".`
+    )
+  }
+}
+
+/**
+ * Validates that a confirmed mint transaction hash is present and unique
+ * across the confirmed mint history.  Failed-attempt evidence is tracked
+ * separately and must not be passed here.
+ */
+export function assertUniqueConfirmedTransactionHash(
+  transactionHash: string | null | undefined,
+  existingConfirmedHashes: Iterable<string>
+): void {
+  if (typeof transactionHash !== "string" || transactionHash.trim().length === 0) {
+    throw new CreditLifecycleError(
+      "Confirmed mint record must include a non-empty transaction hash."
+    )
+  }
+  for (const existing of existingConfirmedHashes) {
+    if (existing === transactionHash) {
+      throw new CreditLifecycleError(
+        `Duplicate confirmed mint transaction hash: "${transactionHash}".`
+      )
+    }
+  }
+}
+
+/**
+ * Validates a full mint log record before persistence: source operation
+ * integrity, tenant boundary, and confirmed transaction hash uniqueness.
+ */
+export function assertValidMintLogRecord(
+  record: MintLogRecord,
+  existingConfirmedHashes: Iterable<string>
+): void {
+  assertValidMintSourceOperation(record.source_operation, record.cooperative_id)
+  assertUniqueConfirmedTransactionHash(record.transaction_hash, existingConfirmedHashes)
+}
+
+/**
+ * Reconciliation query: returns mint log rows that are orphaned (missing or
+ * invalid source operation reference) or mismatched (source operation belongs
+ * to a different cooperative, or confirmed transaction hash is duplicated).
+ *
+ * `sourceOperations` maps operation id → owning cooperative id for the
+ * reading/allocation/credit rows that currently exist.
+ */
+export function reconcileMintLogs(params: {
+  mintLogs: MintLogRecord[]
+  sourceOperations: Map<string, string>
+}): {
+  orphaned: MintLogRecord[]
+  mismatched: MintLogRecord[]
+  duplicateTransactionHashes: MintLogRecord[]
+} {
+  const { mintLogs, sourceOperations } = params
+  const orphaned: MintLogRecord[] = []
+  const mismatched: MintLogRecord[] = []
+  const duplicateTransactionHashes: MintLogRecord[] = []
+
+  const hashCounts = new Map<string, number>()
+  for (const log of mintLogs) {
+    hashCounts.set(log.transaction_hash, (hashCounts.get(log.transaction_hash) ?? 0) + 1)
+  }
+
+  for (const log of mintLogs) {
+    const ref = log.source_operation
+    const owner = ref ? sourceOperations.get(ref.id) : undefined
+
+    if (!ref || !SOURCE_OPERATION_TYPES.includes(ref.type) || !owner) {
+      orphaned.push(log)
+    } else if (owner !== log.cooperative_id || ref.cooperative_id !== log.cooperative_id) {
+      mismatched.push(log)
+    }
+
+    if ((hashCounts.get(log.transaction_hash) ?? 0) > 1) {
+      duplicateTransactionHashes.push(log)
+    }
+  }
+
+  return { orphaned, mismatched, duplicateTransactionHashes }
+}
+
 export class CreditLifecycleError extends Error {
   constructor(message: string) {
     super(message)

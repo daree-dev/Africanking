@@ -8,6 +8,16 @@ import {
   type MeterIngestionVersion,
 } from "@/lib/validation/schemas"
 import { safeDbError, safeCatchError } from "@/lib/errors/safe-error"
+import {
+  normalizeReadingTimestamp,
+  validateReadingEnergy,
+  validateIntervalBounds,
+  findOverlappingReadings,
+  quarantineReading,
+  DEFAULT_INGESTION_POLICY,
+  type IngestionPolicy,
+  type QuarantineReason,
+} from "@/lib/metering/reading-validation"
 
 /**
  * POST /api/meters/readings
@@ -25,7 +35,7 @@ import { safeDbError, safeCatchError } from "@/lib/errors/safe-error"
  * Response: per-reading outcomes array — never an ambiguous whole-batch status.
  */
 
-type ReadingOutcomeStatus = "created" | "duplicate" | "conflict"
+type ReadingOutcomeStatus = "created" | "duplicate" | "conflict" | "quarantined"
 
 interface ReadingOutcome {
   index: number
@@ -34,6 +44,10 @@ interface ReadingOutcome {
   /** Present for duplicate/conflict; shows the first stored row */
   existing_id?: string
   error?: string
+  /** Machine-readable quarantine reason, visible to cooperative admins */
+  reason?: QuarantineReason
+  /** Quarantine record id when the reading was persisted for review */
+  quarantine_id?: string
 }
 
 function getNetInjectedKwh(kwhGenerated: number, kwhSelfConsumed: number) {
@@ -142,18 +156,108 @@ export async function POST(req: NextRequest) {
 
     // Process readings one by one to produce per-reading outcomes (issue #11)
     // and enforce idempotency (issue #12).
+    //
+    // Validation (issues #174 + #175):
+    // - timestamps are normalized to UTC; the original source value/offset is
+    //   retained for traceability (source_timestamp / source_offset_minutes).
+    // - future skew and configured interval bounds are enforced.
+    // - per-meter overlaps (within this batch and against stored rows) are
+    //   rejected and quarantined with a reason visible to cooperative admins.
+    // - energy values are validated against canonical precision/subunit rules
+    //   and capacity/interval-derived bounds; invalid values are rejected
+    //   explicitly (never rounded or clamped).
     const outcomes: ReadingOutcome[] = []
+    const policy: IngestionPolicy = DEFAULT_INGESTION_POLICY
+
+    // Track accepted intervals in this batch so intra-batch overlaps are caught
+    // even before rows are visible to the overlap query.
+    const batchIntervals: Array<{ start: number; end: number; index: number }> = []
 
     for (let i = 0; i < data.readings.length; i++) {
       const r = data.readings[i]!
+
+      // --- Timestamp normalization + integrity (issue #174) ---
+      const ts = normalizeReadingTimestamp(r.reading_timestamp ?? r.reading_date, policy)
+      if (!ts.ok) {
+        outcomes.push(
+          await quarantineOutcome(meterId, meter.cooperative_id, r, i, ts.reason, ts.message, data.schema_version)
+        )
+        continue
+      }
+
+      // --- Interval bounds (issue #174) ---
+      const interval = validateIntervalBounds(r.interval_minutes, policy)
+      if (!interval.ok) {
+        outcomes.push(
+          await quarantineOutcome(meterId, meter.cooperative_id, r, i, interval.reason, interval.message, data.schema_version)
+        )
+        continue
+      }
+
+      // --- Energy precision + physical bounds (issue #175) ---
       const kwhGenerated = r.kwh_generated ?? r.kwh_injected!
       const kwhInjected =
         r.kwh_injected ?? getNetInjectedKwh(kwhGenerated, r.kwh_self_consumed ?? 0)
 
+      const energy = validateReadingEnergy(
+        {
+          kwh_generated: kwhGenerated,
+          kwh_injected: kwhInjected,
+          kwh_self_consumed: r.kwh_self_consumed,
+          power_watts: r.power_watts,
+          interval_minutes: interval.interval_minutes,
+        },
+        policy
+      )
+      if (!energy.ok) {
+        outcomes.push(
+          await quarantineOutcome(meterId, meter.cooperative_id, r, i, energy.reason, energy.message, data.schema_version)
+        )
+        continue
+      }
+
+      // --- Overlap detection per meter (issue #174) ---
+      const startMs = ts.utcMs
+      const endMs = startMs + interval.interval_minutes * 60_000
+
+      const intraBatchOverlap = batchIntervals.find(
+        (b) => startMs < b.end && endMs > b.start
+      )
+      if (intraBatchOverlap) {
+        outcomes.push(
+          await quarantineOutcome(
+            meterId,
+            meter.cooperative_id,
+            r,
+            i,
+            "overlap_interval",
+            `Interval overlaps reading at index ${intraBatchOverlap.index} in the same batch.`,
+            data.schema_version
+          )
+        )
+        continue
+      }
+
+      const overlap = await findOverlappingReadings(supabase, meterId, startMs, endMs)
+      if (overlap) {
+        outcomes.push(
+          await quarantineOutcome(
+            meterId,
+            meter.cooperative_id,
+            r,
+            i,
+            "overlap_interval",
+            `Interval overlaps existing reading ${overlap.id}.`,
+            data.schema_version
+          )
+        )
+        continue
+      }
+
       // Idempotency check: (meter_id, source_event_id, interval_minutes, reading_timestamp)
       // For v1 without source_event_id we still check (meter_id, reading_timestamp, interval)
       // to prevent naive duplicates.
-      const ikey = idempotencyKey(meterId, r)
+      const ikey = idempotencyKey(meterId, { ...r, reading_timestamp: ts.utcIso, interval_minutes: interval.interval_minutes })
       let existingQuery = supabase
         .from("readings")
         .select("id, kwh_generated")
@@ -166,7 +270,19 @@ export async function POST(req: NextRequest) {
         existingQuery = existingQuery.eq("reading_timestamp", ikey.reading_timestamp)
       } else {
         // No stable key — cannot deduplicate; insert fresh
-        outcomes.push(await insertReading(meterId, meter.cooperative_id, r, kwhGenerated, kwhInjected, data.schema_version))
+        batchIntervals.push({ start: startMs, end: endMs, index: i })
+        outcomes.push(
+          await insertReading(
+            meterId,
+            meter.cooperative_id,
+            { ...r, reading_timestamp: ts.utcIso, interval_minutes: interval.interval_minutes },
+            energy.kwhGenerated,
+            energy.kwhInjected,
+            data.schema_version,
+            i,
+            ts
+          )
+        )
         continue
       }
 
@@ -175,7 +291,7 @@ export async function POST(req: NextRequest) {
       if (existing && existing.length > 0) {
         const first = existing[0]!
         // Idempotent replay: same value → return original
-        if (Math.abs(first.kwh_generated - kwhGenerated) < 0.0001) {
+        if (Math.abs(first.kwh_generated - energy.kwhGenerated) < 0.0001) {
           outcomes.push({ index: i, status: "duplicate", reading_id: first.id, existing_id: first.id })
         } else {
           // Conflicting correction — different value with same key
@@ -184,29 +300,80 @@ export async function POST(req: NextRequest) {
             status: "conflict",
             reading_id: null,
             existing_id: first.id,
-            error: `Value conflict: stored=${first.kwh_generated}, submitted=${kwhGenerated}. Submit a correction through the readings API.`,
+            error: `Value conflict: stored=${first.kwh_generated}, submitted=${energy.kwhGenerated}. Submit a correction through the readings API.`,
           })
         }
         continue
       }
 
-      outcomes.push(await insertReading(meterId, meter.cooperative_id, r, kwhGenerated, kwhInjected, data.schema_version, i))
+      batchIntervals.push({ start: startMs, end: endMs, index: i })
+      outcomes.push(
+        await insertReading(
+          meterId,
+          meter.cooperative_id,
+          { ...r, reading_timestamp: ts.utcIso, interval_minutes: interval.interval_minutes },
+          energy.kwhGenerated,
+          energy.kwhInjected,
+          data.schema_version,
+          i,
+          ts
+        )
+      )
     }
 
     const created = outcomes.filter((o) => o.status === "created").length
     const duplicates = outcomes.filter((o) => o.status === "duplicate").length
     const conflicts = outcomes.filter((o) => o.status === "conflict").length
+    const quarantined = outcomes.filter((o) => o.status === "quarantined").length
 
     return NextResponse.json(
       {
         schema_version: data.schema_version,
-        summary: { total: outcomes.length, created, duplicates, conflicts },
+        summary: { total: outcomes.length, created, duplicates, conflicts, quarantined },
         outcomes,
       },
       { status: 201 }
     )
   } catch (err) {
     return safeCatchError(err)
+  }
+}
+
+async function quarantineOutcome(
+  meterId: string,
+  cooperativeId: string,
+  r: {
+    kwh_generated?: number
+    kwh_injected?: number
+    kwh_self_consumed?: number
+    power_watts?: number
+    interval_minutes?: number
+    reading_timestamp?: string
+    reading_date?: string
+    source_event_id?: string
+    source_metadata?: Record<string, unknown>
+  },
+  index: number,
+  reason: QuarantineReason,
+  message: string,
+  schemaVersion: string
+): Promise<ReadingOutcome> {
+  const quarantineId = await quarantineReading(supabase, {
+    meter_id: meterId,
+    cooperative_id: cooperativeId,
+    reason,
+    message,
+    payload: r,
+    schema_version: schemaVersion,
+    source_event_id: r.source_event_id ?? null,
+  })
+  return {
+    index,
+    status: "quarantined",
+    reading_id: null,
+    reason,
+    quarantine_id: quarantineId ?? undefined,
+    error: message,
   }
 }
 
@@ -227,7 +394,8 @@ async function insertReading(
   kwhGenerated: number,
   kwhInjected: number,
   schemaVersion: string,
-  index = 0
+  index = 0,
+  ts?: { utcIso: string; sourceTimestamp: string; sourceOffsetMinutes: number | null }
 ): Promise<ReadingOutcome> {
   const row: Record<string, unknown> = {
     meter_id: meterId,
@@ -242,6 +410,12 @@ async function insertReading(
     source: "meter",
     status: "pending",
     schema_version: schemaVersion,
+  }
+
+  // Traceability: retain the original source timestamp/offset alongside UTC
+  if (ts) {
+    row.source_timestamp = ts.sourceTimestamp
+    row.source_offset_minutes = ts.sourceOffsetMinutes
   }
 
   // v2-only fields

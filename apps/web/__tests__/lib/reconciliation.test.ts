@@ -371,3 +371,252 @@ describe("runReconciliation", () => {
     expect(report.operations[0].outcome).toMatchObject({ state: "skipped_stale" })
   })
 })
+
+// ---------------------------------------------------------------------------
+// #204 — referential integrity for mint operations and transaction evidence
+// ---------------------------------------------------------------------------
+
+describe("#204 mint_log referential integrity", () => {
+  const evidenceByHash = Object.fromEntries(Object.values(ev).map((e) => [e.hash, e]))
+
+  function mintLogTables(mintLog: Row[], certificates: Row[] = []) {
+    return {
+      mint_log: mintLog,
+      certificates,
+      readings: [] as Row[],
+    }
+  }
+
+  it("flags a mint_log row with no source operation reference as orphaned", async () => {
+    const db = mintLogTables([
+      {
+        id: "ml-orphan",
+        cooperative_id: "coop",
+        tx_hash: ev.confirmed.hash,
+        prosumer_address: fixtures.recipient,
+        source_type: null,
+        source_id: null,
+        status: "confirmed",
+      },
+    ])
+    const { client } = fakeSupabase(db)
+    const report = await runReconciliation({
+      supabase: client,
+      fetchEvidence: async (hash) => evidenceByHash[hash],
+      defaultContract: fixtures.contract,
+      kinds: ["mint_log"],
+    })
+
+    const orphan = report.operations.find((o) => o.record.id === "ml-orphan")
+    expect(orphan).toBeDefined()
+    expect(orphan?.verdict).toBe("orphaned_mint_log")
+    expect(orphan?.needs_manual_review).toBe(true)
+    expect(orphan?.repair).toBeNull()
+  })
+
+  it("flags a mint_log row whose source operation does not exist", async () => {
+    const db = mintLogTables(
+      [
+        {
+          id: "ml-dangling",
+          cooperative_id: "coop",
+          tx_hash: ev.confirmed.hash,
+          prosumer_address: fixtures.recipient,
+          source_type: "certificate",
+          source_id: "cert-does-not-exist",
+          status: "confirmed",
+        },
+      ],
+      []
+    )
+    const { client } = fakeSupabase(db)
+    const report = await runReconciliation({
+      supabase: client,
+      fetchEvidence: async (hash) => evidenceByHash[hash],
+      defaultContract: fixtures.contract,
+      kinds: ["mint_log"],
+    })
+
+    const dangling = report.operations.find((o) => o.record.id === "ml-dangling")
+    expect(dangling?.verdict).toBe("orphaned_mint_log")
+    expect(dangling?.needs_manual_review).toBe(true)
+  })
+
+  it("accepts a mint_log row that references an existing certificate", async () => {
+    const db = mintLogTables(
+      [
+        {
+          id: "ml-ok",
+          cooperative_id: "coop",
+          tx_hash: ev.confirmed.hash,
+          prosumer_address: fixtures.recipient,
+          source_type: "certificate",
+          source_id: "cert-1",
+          status: "confirmed",
+        },
+      ],
+      [{ id: "cert-1", cooperative_id: "coop", status: "available", mint_tx_hash: ev.confirmed.hash }]
+    )
+    const { client } = fakeSupabase(db)
+    const report = await runReconciliation({
+      supabase: client,
+      fetchEvidence: async (hash) => evidenceByHash[hash],
+      defaultContract: fixtures.contract,
+      kinds: ["mint_log"],
+    })
+
+    const ok = report.operations.find((o) => o.record.id === "ml-ok")
+    expect(ok?.verdict).toBe("consistent")
+    expect(ok?.needs_manual_review).toBe(false)
+  })
+
+  it("flags a mint_log row whose tx_hash disagrees with its source certificate", async () => {
+    const db = mintLogTables(
+      [
+        {
+          id: "ml-mismatch",
+          cooperative_id: "coop",
+          tx_hash: ev.confirmed.hash,
+          prosumer_address: fixtures.recipient,
+          source_type: "certificate",
+          source_id: "cert-1",
+          status: "confirmed",
+        },
+      ],
+      [{ id: "cert-1", cooperative_id: "coop", status: "available", mint_tx_hash: ev.failed.hash }]
+    )
+    const { client } = fakeSupabase(db)
+    const report = await runReconciliation({
+      supabase: client,
+      fetchEvidence: async (hash) => evidenceByHash[hash],
+      defaultContract: fixtures.contract,
+      kinds: ["mint_log"],
+    })
+
+    const mismatch = report.operations.find((o) => o.record.id === "ml-mismatch")
+    expect(mismatch?.verdict).toBe("mismatched_mint_log")
+    expect(mismatch?.needs_manual_review).toBe(true)
+    expect(mismatch?.repair).toBeNull()
+  })
+
+  it("flags duplicate transaction hashes across mint_log rows", async () => {
+    const db = mintLogTables([
+      {
+        id: "ml-dup-1",
+        cooperative_id: "coop",
+        tx_hash: ev.confirmed.hash,
+        prosumer_address: fixtures.recipient,
+        source_type: "certificate",
+        source_id: "cert-1",
+        status: "confirmed",
+      },
+      {
+        id: "ml-dup-2",
+        cooperative_id: "coop",
+        tx_hash: ev.confirmed.hash,
+        prosumer_address: fixtures.recipient,
+        source_type: "certificate",
+        source_id: "cert-2",
+        status: "confirmed",
+      },
+    ])
+    const { client } = fakeSupabase(db)
+    const report = await runReconciliation({
+      supabase: client,
+      fetchEvidence: async (hash) => evidenceByHash[hash],
+      defaultContract: fixtures.contract,
+      kinds: ["mint_log"],
+    })
+
+    const dups = report.operations.filter((o) => o.verdict === "duplicate_tx_hash")
+    expect(dups.length).toBeGreaterThanOrEqual(1)
+    expect(dups.every((o) => o.needs_manual_review)).toBe(true)
+  })
+
+  it("keeps failed-attempt evidence separate from confirmed mint history", async () => {
+    const db = mintLogTables([
+      {
+        id: "ml-failed",
+        cooperative_id: "coop",
+        tx_hash: ev.failed.hash,
+        prosumer_address: fixtures.recipient,
+        source_type: "certificate",
+        source_id: "cert-1",
+        status: "failed",
+      },
+      {
+        id: "ml-confirmed",
+        cooperative_id: "coop",
+        tx_hash: ev.confirmed.hash,
+        prosumer_address: fixtures.recipient,
+        source_type: "certificate",
+        source_id: "cert-1",
+        status: "confirmed",
+      },
+    ])
+    const { client } = fakeSupabase(db)
+    const report = await runReconciliation({
+      supabase: client,
+      fetchEvidence: async (hash) => evidenceByHash[hash],
+      defaultContract: fixtures.contract,
+      kinds: ["mint_log"],
+    })
+
+    const failed = report.operations.find((o) => o.record.id === "ml-failed")
+    const confirmed = report.operations.find((o) => o.record.id === "ml-confirmed")
+    expect(failed?.verdict).toBe("consistent")
+    expect(confirmed?.verdict).toBe("consistent")
+    // Failed attempts are never promoted into confirmed history.
+    expect(failed?.repair).toBeNull()
+  })
+
+  it("reconciles simulated transaction states against mint_log evidence", async () => {
+    const states: Record<string, TransactionEvidence> = {
+      [ev.confirmed.hash]: ev.confirmed,
+      [ev.failed.hash]: ev.failed,
+      [ev.missing.hash]: ev.missing,
+    }
+    const db = mintLogTables([
+      {
+        id: "ml-confirmed",
+        cooperative_id: "coop",
+        tx_hash: ev.confirmed.hash,
+        prosumer_address: fixtures.recipient,
+        source_type: "certificate",
+        source_id: "cert-1",
+        status: "confirmed",
+      },
+      {
+        id: "ml-failed",
+        cooperative_id: "coop",
+        tx_hash: ev.failed.hash,
+        prosumer_address: fixtures.recipient,
+        source_type: "certificate",
+        source_id: "cert-1",
+        status: "failed",
+      },
+      {
+        id: "ml-missing",
+        cooperative_id: "coop",
+        tx_hash: ev.missing.hash,
+        prosumer_address: fixtures.recipient,
+        source_type: "certificate",
+        source_id: "cert-1",
+        status: "confirmed",
+      },
+    ])
+    const { client } = fakeSupabase(db)
+    const report = await runReconciliation({
+      supabase: client,
+      fetchEvidence: async (hash) => states[hash],
+      defaultContract: fixtures.contract,
+      kinds: ["mint_log"],
+    })
+
+    const byId = Object.fromEntries(report.operations.map((o) => [o.record.id, o]))
+    expect(byId["ml-confirmed"].verdict).toBe("consistent")
+    expect(byId["ml-failed"].verdict).toBe("consistent")
+    expect(byId["ml-missing"].verdict).toBe("missing_evidence")
+    expect(byId["ml-missing"].needs_manual_review).toBe(true)
+  })
+})

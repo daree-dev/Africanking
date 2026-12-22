@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import { createClient } from "@supabase/supabase-js"
 import { checkRateLimit, getClientIp } from "@/lib/rate-limit"
+import { createResilientFetch } from "@/server/dependencies/resilience"
 
 export async function POST(req: NextRequest) {
   const ip = getClientIp(req)
@@ -16,7 +17,8 @@ export async function POST(req: NextRequest) {
     // Use anon key for auth flows
     const supabase = createClient(
       process.env.NEXT_PUBLIC_SUPABASE_URL!,
-      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? process.env.SUPABASE_SERVICE_ROLE_KEY!
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? process.env.SUPABASE_SERVICE_ROLE_KEY!,
+      { global: { fetch: createResilientFetch("mail") } }
     )
 
     const origin = req.headers.get("origin") ?? process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000"

@@ -374,4 +374,206 @@ describe("POST /api/meters/readings — timestamp integrity (#14)", () => {
     const json = await res.json()
     expect(json.items.rejected[0].errors[0]).toMatch(/valid ISO 8601/)
   })
+
+  it("normalizes each item independently across a DST transition", async () => {
+    // America/Argentina/Buenos Aires has no DST, so use a US-style offset pair
+    // to exercise the spring-forward boundary: 01:30-05:00 and 03:30-04:00 are
+    // one hour apart in UTC despite the local clock jumping two hours.
+    const beforeDst = "2025-03-09T01:30:00-05:00"
+    const afterDst = "2025-03-09T03:30:00-04:00"
+    const captured: Array<Record<string, unknown>> = []
+
+    mockFromFn.mockImplementationOnce(() => ({
+      select: vi.fn(() => ({
+        eq: vi.fn(() => ({
+          single: vi.fn().mockResolvedValue({ data: activeMeter, error: null }),
+        })),
+      })),
+    }))
+    for (let i = 0; i < 2; i++) {
+      mockFromFn.mockImplementationOnce(() => ({
+        select: vi.fn(() => ({
+          eq: vi.fn(() => ({
+            eq: vi.fn(() => ({
+              single: vi.fn().mockResolvedValue({ data: null, error: null }),
+            })),
+          })),
+        })),
+      }))
+      mockFromFn.mockImplementationOnce(() => ({
+        insert: vi.fn((row: unknown) => {
+          captured.push(row as Record<string, unknown>)
+          return {
+            select: vi.fn(() => ({
+              single: vi.fn().mockResolvedValue({ data: { id: `r-dst-${i}` }, error: null }),
+            })),
+          }
+        }),
+      }))
+    }
+
+    const res = await POST(
+      makeRequest({
+        meter_id: METER_ID,
+        readings: [
+          { kwh_injected: 1.0, reading_timestamp: beforeDst },
+          { kwh_injected: 1.0, reading_timestamp: afterDst },
+        ],
+      })
+    )
+    expect(res.status).toBe(201)
+    expect(captured).toHaveLength(2)
+    expect(captured[0].reading_timestamp).toBe("2025-03-09T06:30:00.000Z")
+    expect(captured[1].reading_timestamp).toBe("2025-03-09T07:30:00.000Z")
+    // Source values retained for traceability
+    expect(captured[0].reading_timestamp_source).toBe(beforeDst)
+    expect(captured[1].reading_timestamp_source).toBe(afterDst)
+  })
+
+  it("rejects timestamp older than the configured lookback window with a reason", async () => {
+    setupMocks({ meterData: { data: activeMeter, error: null } })
+    const ancient = "2001-01-01T00:00:00Z"
+    const res = await POST(
+      makeRequest({
+        meter_id: METER_ID,
+        readings: [{ kwh_injected: 1.5, reading_timestamp: ancient }],
+      })
+    )
+    expect(res.status).toBe(422)
+    const json = await res.json()
+    expect(json.items.rejected[0].errors[0]).toMatch(/window|too old|out of/i)
+  })
+
+  it("rejects overlapping intervals within the same batch", async () => {
+    setupMocks({
+      meterData: { data: activeMeter, error: null },
+      perItem: [
+        [
+          { data: null, error: null },
+          { data: { id: "r-0" }, error: null },
+        ],
+      ],
+    })
+    const res = await POST(
+      makeRequest({
+        meter_id: METER_ID,
+        readings: [
+          { kwh_injected: 1.5, reading_timestamp: "2025-04-01T10:00:00Z" },
+          // Same interval start → overlap
+          { kwh_injected: 2.0, reading_timestamp: "2025-04-01T10:00:00Z" },
+        ],
+      })
+    )
+    expect(res.status).toBe(207)
+    const json = await res.json()
+    expect(json.accepted).toBe(1)
+    expect(json.rejected).toBe(1)
+    expect(json.items.rejected[0].errors[0]).toMatch(/overlap|duplicate/i)
+  })
+
+  it("accepts out-of-order arrival within a batch and preserves both readings", async () => {
+    setupMocks({
+      meterData: { data: activeMeter, error: null },
+      perItem: [
+        [
+          { data: null, error: null },
+          { data: { id: "r-late" }, error: null },
+        ],
+        [
+          { data: null, error: null },
+          { data: { id: "r-early" }, error: null },
+        ],
+      ],
+    })
+    const res = await POST(
+      makeRequest({
+        meter_id: METER_ID,
+        readings: [
+          { kwh_injected: 2.0, reading_timestamp: "2025-04-01T10:15:00Z" },
+          { kwh_injected: 1.0, reading_timestamp: "2025-04-01T10:00:00Z" },
+        ],
+      })
+    )
+    expect(res.status).toBe(201)
+    const json = await res.json()
+    expect(json.accepted).toBe(2)
+    expect(json.rejected).toBe(0)
+  })
+})
+
+describe("POST /api/meters/readings — energy precision and bounds (#15)", () => {
+  beforeEach(() => vi.clearAllMocks())
+
+  it("rejects negative energy with an explicit error", async () => {
+    setupMocks({ meterData: { data: activeMeter, error: null } })
+    const res = await POST(
+      makeRequest({
+        meter_id: METER_ID,
+        readings: [{ kwh_injected: -1.5, reading_timestamp: "2025-05-01T12:00:00Z" }],
+      })
+    )
+    expect(res.status).toBe(422)
+    const json = await res.json()
+    expect(json.items.rejected[0].errors[0]).toMatch(/negative|nonnegative|>= 0/i)
+  })
+
+  it("rejects energy with more precision than the canonical subunit allows", async () => {
+    setupMocks({ meterData: { data: activeMeter, error: null } })
+    const res = await POST(
+      makeRequest({
+        meter_id: METER_ID,
+        readings: [{ kwh_injected: 1.23456789, reading_timestamp: "2025-05-01T12:00:00Z" }],
+      })
+    )
+    expect(res.status).toBe(422)
+    const json = await res.json()
+    expect(json.items.rejected[0].errors[0]).toMatch(/precision|decimal|subunit/i)
+  })
+
+  it("rejects energy exceeding the meter capacity-derived bound", async () => {
+    setupMocks({
+      meterData: {
+        data: { ...activeMeter, capacity_kw: 10 },
+        error: null,
+      },
+    })
+    const res = await POST(
+      makeRequest({
+        meter_id: METER_ID,
+        readings: [{ kwh_injected: 1000, reading_timestamp: "2025-05-01T12:00:00Z" }],
+      })
+    )
+    expect(res.status).toBe(422)
+    const json = await res.json()
+    expect(json.items.rejected[0].errors[0]).toMatch(/capacity|bound|exceed/i)
+  })
+
+  it("accepts boundary values at zero and at the capacity limit", async () => {
+    setupMocks({
+      meterData: { data: { ...activeMeter, capacity_kw: 10 }, error: null },
+      perItem: [
+        [
+          { data: null, error: null },
+          { data: { id: "r-zero" }, error: null },
+        ],
+        [
+          { data: null, error: null },
+          { data: { id: "r-limit" }, error: null },
+        ],
+      ],
+    })
+    const res = await POST(
+      makeRequest({
+        meter_id: METER_ID,
+        readings: [
+          { kwh_injected: 0, reading_timestamp: "2025-05-01T12:00:00Z" },
+          { kwh_injected: 10, reading_timestamp: "2025-05-01T12:15:00Z" },
+        ],
+      })
+    )
+    expect(res.status).toBe(201)
+    const json = await res.json()
+    expect(json.accepted).toBe(2)
+    expect(json.rejected).toBe(0)
+  })
 })

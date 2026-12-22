@@ -66,3 +66,33 @@ CREATE TABLE IF NOT EXISTS chain_event_gaps (
 ALTER TABLE chain_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE chain_event_cursors ENABLE ROW LEVEL SECURITY;
 ALTER TABLE chain_event_gaps ENABLE ROW LEVEL SECURITY;
+
+-- #206: make the RLS posture an auditable deployment invariant. Every table
+-- created above is server-only, so we record an explicit deny-all policy for
+-- anon/authenticated roles rather than relying on the absence of policies.
+-- (Service role bypasses RLS by design and is restricted to server-only code.)
+DO $$
+DECLARE
+  t TEXT;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['chain_events', 'chain_event_cursors', 'chain_event_gaps']
+  LOOP
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_policies
+      WHERE schemaname = 'public' AND tablename = t AND policyname = 'server_only_deny_clients'
+    ) THEN
+      EXECUTE format(
+        'CREATE POLICY server_only_deny_clients ON %I FOR ALL TO anon, authenticated USING (false) WITH CHECK (false)',
+        t
+      );
+    END IF;
+  END LOOP;
+END $$;
+
+-- #204: mint_log must reference a logical source operation and the confirming
+-- Stellar transaction. This migration is additive; the referential-integrity
+-- constraints are introduced in the ordered mint_log migration that follows
+-- this one. Here we only add the supporting index so the later constraint can
+-- be validated without a long table lock, and we keep existing rows untouched.
+CREATE INDEX IF NOT EXISTS chain_events_tx_hash_network_idx
+  ON chain_events (network, tx_hash);

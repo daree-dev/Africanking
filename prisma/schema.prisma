@@ -42,3 +42,81 @@ model AuditEvent {
   @@index([operationId])
   @@index([createdAt])
 }
+
+// ---------------------------------------------------------------------------
+// Meter readings (timestamp integrity + precision/bounds metadata)
+// ---------------------------------------------------------------------------
+//
+// Migration / rollout notes (issues #174 and #175):
+//   * All new columns are nullable or carry defaults so existing rows remain
+//     valid and the migration is additive (no destructive rewrite of evidence).
+//   * `timestampUtc` is the canonical, normalized UTC instant used for ordering
+//     and overlap detection. `sourceTimestamp` and `sourceOffsetMinutes`
+//     retain the original source value/offset for traceability.
+//   * `energyWh` stores energy as an integer number of watt-hours (canonical
+//     subunit, 1 kWh = 1000 Wh) to avoid floating-point drift. `energyKwh` is
+//     retained for backwards compatibility and is derived, never authoritative.
+//   * `status` distinguishes accepted readings from quarantined/rejected ones;
+//     `rejectionReason` is surfaced to cooperative administrators.
+//   * Backfill: for pre-existing rows, set `timestampUtc = recordedAt`,
+//     `status = 'ACCEPTED'`, and `energyWh = round(energyKwh * 1000)` in a
+//     separate, idempotent data migration before making `timestampUtc` and
+//     `status` non-null in a follow-up release.
+//   * Recovery: quarantined rows are never deleted; a correction is recorded as
+//     a new row referencing `supersedesReadingId` so the audit history is kept.
+
+/// Ingestion status for a meter reading.
+enum ReadingStatus {
+  ACCEPTED
+  QUARANTINED
+  REJECTED
+}
+
+model MeterReading {
+  id        String   @id @default(cuid())
+  meterId   String
+  /// Cooperative/tenant scope for isolation checks.
+  cooperativeId String
+
+  /// Canonical normalized UTC instant (authoritative for ordering/overlap).
+  timestampUtc DateTime?
+  /// Original source timestamp string exactly as delivered (traceability).
+  sourceTimestamp String?
+  /// Source UTC offset in minutes (e.g. -300 for UTC-05:00); retained so
+  /// daylight-saving transitions can be reconstructed.
+  sourceOffsetMinutes Int?
+  /// Source time zone identifier (IANA name) when supplied by the device.
+  sourceTimeZone String?
+
+  /// Legacy floating-point kWh value (kept for API compatibility only).
+  energyKwh Float?
+  /// Canonical integer energy in watt-hours (1 kWh = 1000 Wh).
+  energyWh BigInt?
+  /// Declared unit of the source value, e.g. "kWh" | "Wh" | "MWh".
+  sourceUnit String?
+  /// Interval length in seconds covered by this reading.
+  intervalSeconds Int?
+
+  /// Ingestion status; defaults to ACCEPTED for legacy rows.
+  status ReadingStatus @default(ACCEPTED)
+  /// Machine-readable reason code when status is not ACCEPTED
+  /// (e.g. FUTURE_TIMESTAMP | OUT_OF_WINDOW | OVERLAP | NEGATIVE_ENERGY |
+  ///  EXCEEDS_CAPACITY | PRECISION_LOSS).
+  rejectionReason String?
+  /// Human-readable detail shown to cooperative administrators.
+  rejectionDetail String?
+
+  /// Provenance: idempotency key for duplicate delivery / safe replay.
+  idempotencyKey String?
+  /// Original ingestion batch or source system identifier.
+  sourceSystem String?
+  /// When this row was received by the server.
+  recordedAt DateTime @default(now())
+  /// If this row corrects an earlier reading, points at the superseded row.
+  supersedesReadingId String?
+
+  @@unique([meterId, idempotencyKey])
+  @@index([meterId, timestampUtc])
+  @@index([cooperativeId, status])
+  @@index([status, rejectionReason])
+}

@@ -11,7 +11,7 @@ import { DashboardHeader } from "@/components/dashboard-header"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { ArrowLeft, Award, Zap, Flame, Leaf, Clock, ExternalLink, ChevronDown, ChevronUp, AlertCircle } from "lucide-react"
+import { ArrowLeft, Award, Zap, Flame, Leaf, Clock, ExternalLink, ChevronDown, ChevronUp, AlertCircle, Lock } from "lucide-react"
 import { InfoTooltip } from "@/components/shared/info-tooltip"
 import { Spinner } from "@/components/ui/spinner"
 import { useAuth } from "@/lib/auth-context"
@@ -52,6 +52,7 @@ function StatusBadge({
 
 function CertificateCard({ cert, t, onRetire }: { cert: Certificate; t: (key: string) => string; onRetire?: (cert: Certificate) => void }) {
   const [expanded, setExpanded] = useState(false)
+  const isLegacy = cert.status === "retired"
 
   return (
     <Card className="border border-border">
@@ -66,6 +67,12 @@ function CertificateCard({ cert, t, onRetire }: { cert: Certificate; t: (key: st
                 {cert.cooperatives?.name || cert.cooperative_id}
               </Link>
               <StatusBadge status={cert.status} t={t} />
+              {isLegacy && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full border border-muted-foreground/30 text-muted-foreground">
+                  <Lock className="w-3 h-3" aria-hidden="true" />
+                  {t("certificates.legacyReadOnly")}
+                </span>
+              )}
             </div>
             <p className="text-xs text-muted-foreground">
               {t("certificates.period")}:{" "}
@@ -106,6 +113,8 @@ function CertificateCard({ cert, t, onRetire }: { cert: Certificate; t: (key: st
             )}
             <button
               onClick={() => setExpanded(!expanded)}
+              aria-expanded={expanded}
+              aria-label={t("certificates.toggleDetails")}
               className="text-muted-foreground hover:text-foreground transition-colors p-1"
             >
               {expanded ? (
@@ -119,6 +128,11 @@ function CertificateCard({ cert, t, onRetire }: { cert: Certificate; t: (key: st
 
         {expanded && (
           <div className="mt-4 pt-4 border-t border-border space-y-2 text-xs">
+            {isLegacy && (
+              <p className="text-muted-foreground italic">
+                {t("certificates.legacyReadOnlyHint")}
+              </p>
+            )}
             <div className="grid grid-cols-2 gap-2">
               <div>
                 <span className="text-muted-foreground">ID:</span>
@@ -213,149 +227,104 @@ export default function CertificatesPage() {
             {t("common.back")}
           </Button>
 
-          <h1 className="text-2xl md:text-3xl font-bold flex items-center gap-2">
-            <Award className="w-7 h-7 text-energy-green" />
-            {t("certificates.title")}
-          </h1>
+          <div className="space-y-1">
+            <h1 className="text-2xl md:text-3xl font-bold flex items-center gap-2">
+              <Award className="w-7 h-7 text-energy-green" />
+              {t("certificates.title")}
+            </h1>
+            <p className="text-sm text-muted-foreground">
+              {t("certificates.memberAllocationSubtitle")}
+            </p>
+          </div>
 
           {/* Compact Stats */}
           {stats && !statsError && (
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
               <CertificateStatCard
-                value={stats.total_kwh_certified.toLocaleString()}
-                label={t("certificates.stats.certified")}
-                tooltip={t("certificates.tooltip.certified")}
-                icon={<Zap className="w-5 h-5 text-energy-green" />}
-                containerClassName="bg-energy-green/10 border-energy-green/20"
-                valueClassName="text-energy-green"
-                interactive
-                isActive={statusFilter === "all"}
-                onClick={() => handleStatusQuickFilter("all")}
+                label={t("certificates.stats.total")}
+                value={stats.total}
+                icon={<Award className="w-4 h-4" />}
               />
-
               <CertificateStatCard
-                value={stats.total_kwh_retired.toLocaleString()}
-                label={t("certificates.stats.retired")}
-                tooltip={t("certificates.tooltip.retired")}
-                icon={<Flame className="w-5 h-5 text-solar-orange" />}
-                containerClassName="bg-solar-orange/10 border-solar-orange/20"
-                valueClassName="text-solar-orange"
-                interactive
-                isActive={statusFilter === "retired"}
-                onClick={() => handleStatusQuickFilter("retired")}
-              />
-
-              <CertificateStatCard
-                value={stats.co2_avoided_kg.toLocaleString()}
-                label={t("certificates.stats.co2")}
-                tooltip={t("certificates.tooltip.co2")}
-                icon={<Leaf className="w-5 h-5 text-web3-purple" />}
-                containerClassName="bg-web3-purple/10 border-web3-purple/20"
-                valueClassName="text-web3-purple"
-              />
-
-              <CertificateStatCard
-                value={stats.certificates_pending}
-                label={t("certificates.stats.pending")}
-                tooltip={t("certificates.tooltip.pending")}
-                icon={<Clock className="w-5 h-5 text-blue-500" />}
-                containerClassName="bg-blue-500/10 border-blue-500/20"
-                valueClassName="text-blue-500"
-                interactive
-                isActive={statusFilter === "pending"}
-                onClick={() => handleStatusQuickFilter("pending")}
-              />
-
-              <CertificateStatCard
-                value={stats.certificates_available}
                 label={t("certificates.stats.available")}
-                tooltip={t("certificates.tooltip.available")}
-                icon={<Award className="w-5 h-5 text-solar-yellow" />}
-                containerClassName="bg-solar-yellow/10 border-solar-yellow/20"
-                valueClassName="text-solar-yellow"
-                interactive
-                isActive={statusFilter === "available"}
-                onClick={() => handleStatusQuickFilter("available")}
+                value={stats.available}
+                icon={<Zap className="w-4 h-4" />}
+              />
+              <CertificateStatCard
+                label={t("certificates.stats.pending")}
+                value={stats.pending}
+                icon={<Clock className="w-4 h-4" />}
+              />
+              <CertificateStatCard
+                label={t("certificates.stats.retired")}
+                value={stats.retired}
+                icon={<Flame className="w-4 h-4" />}
+              />
+              <CertificateStatCard
+                label={t("certificates.stats.totalKwh")}
+                value={stats.total_kwh.toLocaleString()}
+                icon={<Leaf className="w-4 h-4" />}
               />
             </div>
           )}
 
           {/* Filters */}
-          <div className="flex flex-wrap gap-3">
+          <div className="flex flex-col sm:flex-row gap-3">
             <Select value={techFilter} onValueChange={setTechFilter}>
-              <SelectTrigger className="w-40">
-                <SelectValue
-                  placeholder={t("certificates.filter.technology")}
-                />
+              <SelectTrigger className="w-full sm:w-48">
+                <SelectValue placeholder={t("certificates.filter.technology")} />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="all">
-                  {t("certificates.filter.all")}
-                </SelectItem>
+                <SelectItem value="all">{t("certificates.filter.allTechnologies")}</SelectItem>
                 {technologies.map((tech) => (
-                  <SelectItem key={tech} value={tech}>
-                    {tech.charAt(0).toUpperCase() + tech.slice(1)}
+                  <SelectItem key={tech} value={tech} className="capitalize">
+                    {tech}
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
-
-            <Select
-              value={statusFilter}
-              onValueChange={(value) =>
-                setStatusFilter(value as CertificateStatusFilter)
-              }
-            >
-              <SelectTrigger className="w-40">
-                <SelectValue placeholder={t("certificates.filter.status")} />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">
-                  {t("certificates.filter.all")}
-                </SelectItem>
-                <SelectItem value="pending">
-                  {t("certificates.status.pending")}
-                </SelectItem>
-                <SelectItem value="available">
-                  {t("certificates.status.available")}
-                </SelectItem>
-                <SelectItem value="retired">
-                  {t("certificates.status.retired")}
-                </SelectItem>
-              </SelectContent>
-            </Select>
+            <div className="flex gap-2 flex-wrap">
+              {(["all", "pending", "available", "retired"] as CertificateStatusFilter[]).map(
+                (status) => (
+                  <Button
+                    key={status}
+                    size="sm"
+                    variant={statusFilter === status ? "default" : "outline"}
+                    onClick={() => handleStatusQuickFilter(status)}
+                  >
+                    {t(`certificates.status.${status}`)}
+                  </Button>
+                ),
+              )}
+            </div>
           </div>
 
-          {/* Certificates List */}
-          {certsLoading && (
-            <div className="flex items-center gap-2 text-muted-foreground py-8 justify-center">
-              <Spinner className="size-5" />
+          {/* List */}
+          {certsLoading ? (
+            <div className="flex justify-center py-12">
+              <Spinner />
             </div>
-          )}
-          {certsError && (
-            <div className="text-center py-8">
-              <AlertCircle className="w-8 h-8 text-destructive mx-auto mb-2" />
-              <p className="text-sm text-destructive">{certsError}</p>
-            </div>
-          )}
-          {!certsLoading && !certsError && certificates.length === 0 && (
-            <Card>
-              <CardContent className="py-12 text-center">
-                <Award className="w-12 h-12 text-muted-foreground mx-auto mb-4 opacity-50" />
-                <p className="text-muted-foreground">
-                  {t("certificates.noData")}
-                </p>
+          ) : certsError ? (
+            <Card className="border-destructive/30">
+              <CardContent className="p-6 flex items-center gap-3 text-sm text-destructive">
+                <AlertCircle className="w-4 h-4" />
+                {t("certificates.error.load")}
               </CardContent>
             </Card>
-          )}
-          {!certsLoading && !certsError && certificates.length > 0 && (
-            <div className="space-y-3">
+          ) : certificates.length === 0 ? (
+            <Card>
+              <CardContent className="p-8 text-center text-sm text-muted-foreground">
+                {t("certificates.empty")}
+              </CardContent>
+            </Card>
+          ) : (
+            <div className="grid gap-3">
               {certificates.map((cert) => (
                 <CertificateCard
                   key={cert.id}
                   cert={cert}
                   t={t}
-                  onRetire={isAuthenticated ? setRetireCert : undefined}
+                  onRetire={setRetireCert}
                 />
               ))}
             </div>
@@ -363,12 +332,13 @@ export default function CertificatesPage() {
         </div>
       </main>
 
-      <RetireCertificateModal
-        isOpen={!!retireCert}
-        onClose={() => setRetireCert(null)}
-        certificate={retireCert}
-        onSuccess={handleRetireSuccess}
-      />
+      {retireCert && (
+        <RetireCertificateModal
+          certificate={retireCert}
+          onClose={() => setRetireCert(null)}
+          onSuccess={handleRetireSuccess}
+        />
+      )}
     </div>
   );
 }

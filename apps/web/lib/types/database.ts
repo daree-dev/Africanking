@@ -12,6 +12,11 @@ export interface Cooperative {
   created_at: string
 }
 
+/**
+ * Canonical member record (Issue #205). Authentication identities are stored
+ * separately in `member_identities`; cooperative membership lives in
+ * `cooperative_memberships` so a member can belong to multiple cooperatives.
+ */
 export interface Member {
   id: string
   stellar_address: string
@@ -20,6 +25,31 @@ export interface Member {
   panel_capacity_kw: number | null
   cooperative_id: string | null
   role: "prosumer" | "copropietario" | "mixed"
+  created_at: string
+  /** Issue #205 — canonical identity fields (nullable during backfill) */
+  canonical_address: string | null
+  status: "active" | "merged" | "archived"
+  merged_into_member_id: string | null
+}
+
+/** Issue #205 — authentication identity separated from cooperative membership */
+export interface MemberIdentity {
+  id: string
+  member_id: string
+  provider: "stellar" | "email" | "wallet"
+  provider_subject: string
+  created_at: string
+}
+
+/** Issue #205 — cooperative membership relationship (many-to-many) */
+export interface CooperativeMembership {
+  id: string
+  member_id: string
+  cooperative_id: string
+  role: "prosumer" | "copropietario" | "mixed" | "admin"
+  status: "active" | "inactive" | "pending"
+  joined_at: string
+  left_at: string | null
   created_at: string
 }
 
@@ -147,12 +177,68 @@ export interface Retirement {
   retired_at: string
 }
 
+/**
+ * Confirmed mint history (Issue #204). `reading_id`, `allocation_id` and
+ * `certificate_id` are required foreign keys; `tx_hash` is unique.
+ */
 export interface MintLog {
   id: string
-  reading_id: string | null
-  certificate_id: string | null
+  reading_id: string
+  allocation_id: string
+  certificate_id: string
   prosumer_address: string
   amount_hdrop: number
   tx_hash: string
   minted_at: string
 }
+
+/**
+ * Failed mint attempt evidence (Issue #204). Kept separate from confirmed
+ * `mint_logs` history; `tx_hash` is not unique here because a failed attempt
+ * may not have produced a transaction.
+ */
+export interface MintAttempt {
+  id: string
+  reading_id: string
+  allocation_id: string | null
+  certificate_id: string | null
+  prosumer_address: string
+  amount_hdrop: number
+  tx_hash: string | null
+  error_code: string | null
+  error_message: string | null
+  attempted_at: string
+}
+
+/**
+ * Issue #206 — inventory of tenant-scoped tables that must have RLS enabled
+ * with least-privilege policies. Used by deployment checks and tests.
+ */
+export type TenantTableName =
+  | "cooperatives"
+  | "members"
+  | "member_identities"
+  | "cooperative_memberships"
+  | "member_share_versions"
+  | "meters"
+  | "readings"
+  | "certificates"
+  | "credit_allocations"
+  | "retirements"
+  | "mint_logs"
+  | "mint_attempts"
+
+export const TENANT_TABLES: readonly TenantTableName[] = [
+  "cooperatives",
+  "members",
+  "member_identities",
+  "cooperative_memberships",
+  "member_share_versions",
+  "meters",
+  "readings",
+  "certificates",
+  "credit_allocations",
+  "retirements",
+  "mint_logs",
+  "mint_attempts",
+] as const

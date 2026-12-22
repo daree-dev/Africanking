@@ -186,3 +186,31 @@ Estado DB:       is_validated:      tx_hash:          member_percent:  billed_at
 pending          true               0x7a8b...         30%, 20%, ...    timestamp
 ```
 
+---
+
+## Integridad referencial del mint y evidencia de transacción (#204)
+
+El registro de mint (`mint_log`) nunca es evidencia huérfana: cada fila debe identificar la operación lógica que la originó y la transacción Stellar que la confirma.
+
+- **Referencia obligatoria a la operación lógica.** Cada `mint_log` referencia una operación válida de lectura, asignación o crédito (`reading` / `allocation` / `credit`). Una fila sin referencia válida es rechazada por la base de datos (constraint + RLS por tenant).
+- **Unicidad del hash de transacción confirmada.** El `tx_hash` de un mint confirmado es único: no pueden existir dos mints confirmados que apunten a la misma transacción Stellar.
+- **Evidencia de intentos fallidos separada.** Los intentos fallidos (rechazo de la red, error de contrato, timeout) se guardan en una tabla de evidencia de intentos fallidos, no en el historial de mints confirmados. Así el historial confirmado queda limpio y auditable, y los fallos siguen siendo trazables.
+- **Reconciliación.** Existe una consulta de reconciliación que detecta filas huérfanas (sin operación lógica) o desalineadas (hash duplicado, estado de transacción inconsistente) contra los estados simulados de transacción.
+- **Migración y rollout.** Las migraciones son ordenadas; antes de aplicar la unicidad se reconcilian duplicados existentes. Rollback documentado: revertir la migración en orden inverso sin borrar evidencia de intentos fallidos.
+
+---
+
+## Identidad canónica de miembro y membresía cooperativa (#205)
+
+Los prosumers legacy y la semántica nueva de "miembro" pueden duplicar o desalinear identidad y membresía. El modelo canónico separa:
+
+- **Registro canónico de miembro** (`member`): la identidad cooperativa (nombre, cooperativa, estado).
+- **Identidades de autenticación** (`auth_identity`): wallets, emails u otros factores de login, separados de la membresía cuando corresponde.
+- **Membresía cooperativa** (`membership`): relación miembro ↔ cooperativa, con su porcentaje de participación. Un miembro puede tener múltiples membresías; una wallet duplicada se reporta como conflicto.
+
+**Migración desde prosumers legacy.** La migración convierte filas legacy a registros canónicos y reporta explícitamente los conflictos (wallets duplicadas, múltiples membresías, referencias a cooperativa faltantes) en lugar de descartarlos silenciosamente. Los conflictos deben resolverse antes de aplicar las constraints de unicidad.
+
+**Compatibilidad hacia atrás y sunset.** Las lecturas compatibles con el esquema legacy se mantienen solo durante un período de sunset documentado; pasado ese período, las lecturas legacy se retiran. El período de sunset se anuncia en el changelog de migraciones y se monitorea el uso de las rutas legacy antes de retirarlas.
+
+**Aislamiento por tenant.** Tanto `mint_log` como `member`/`membership` aplican RLS por cooperativa (tenant); las constraints se validan contra acceso cross-tenant, datos existentes y casos borde de migración.
+

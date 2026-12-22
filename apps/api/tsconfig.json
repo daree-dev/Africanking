@@ -28,6 +28,12 @@
       "@/server/*": [
         "./server/*"
       ],
+      "@/lib/supabase": [
+        "./server/supabase"
+      ],
+      "@/lib/evidence": [
+        "./lib/evidence"
+      ],
       "@/lib/*": [
         "../web/lib/*"
       ]
