@@ -5,7 +5,14 @@ import { authOptions } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { submitMintTransaction } from "@/lib/stellar";
 
-type MintOperationStatus = "PENDING" | "SUBMITTED" | "CONFIRMED" | "FAILED";
+type MintOperationStatus =
+  | "QUEUED"
+  | "SUBMITTED"
+  | "CONFIRMED"
+  | "FAILED"
+  | "RECONCILIATION_REQUIRED";
+
+const MAX_MINT_ATTEMPTS = 3;
 
 interface MintOperationRecord {
   id: string;
@@ -16,6 +23,8 @@ interface MintOperationRecord {
   payloadHash: string;
   status: MintOperationStatus;
   transactionHash: string | null;
+  attempts: number;
+  terminalReason: string | null;
   result: unknown;
   createdAt: Date;
   updatedAt: Date;
@@ -108,6 +117,8 @@ function serializeOperation(operation: MintOperationRecord) {
     operationId: operation.operationId,
     status: operation.status,
     transactionHash: operation.transactionHash,
+    attempts: operation.attempts,
+    terminalReason: operation.terminalReason,
     result: operation.result,
     createdAt: operation.createdAt,
     updatedAt: operation.updatedAt,
@@ -207,42 +218,68 @@ export async function POST(request: NextRequest) {
     memberId,
     amount,
     payloadHash,
-    status: "PENDING",
+    status: "QUEUED",
     transactionHash: null,
+    attempts: 0,
+    terminalReason: null,
     result: null,
   });
 
-  try {
-    const submission = await submitMintTransaction({
-      cooperativeId,
-      memberId,
-      amount,
-      operationId,
+  let current = operation;
+  while (current.attempts < MAX_MINT_ATTEMPTS) {
+    const attempt = current.attempts + 1;
+    current = await store.update(operationId, {
+      status: "SUBMITTED",
+      attempts: attempt,
     });
 
-    const updated = await store.update(operationId, {
-      status: submission.status === "confirmed" ? "CONFIRMED" : "SUBMITTED",
-      transactionHash: submission.transactionHash,
-      result: submission.result ?? null,
-    });
+    try {
+      const submission = await submitMintTransaction({
+        cooperativeId,
+        memberId,
+        amount,
+        operationId,
+      });
 
-    return NextResponse.json({ operation: serializeOperation(updated) });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Mint submission failed.";
-    const failed = await store.update(operationId, {
-      status: "FAILED",
-      result: { message },
-    });
+      const confirmed = submission.status === "confirmed";
+      current = await store.update(operationId, {
+        status: confirmed ? "CONFIRMED" : "SUBMITTED",
+        transactionHash: submission.transactionHash,
+        result: submission.result ?? null,
+        terminalReason: confirmed ? null : current.terminalReason,
+      });
 
-    return NextResponse.json(
-      {
-        error: {
-          code: "MINT_SUBMISSION_FAILED",
-          message,
+      return NextResponse.json({ operation: serializeOperation(current) });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Mint submission failed.";
+      const retryable = attempt < MAX_MINT_ATTEMPTS;
+
+      if (retryable) {
+        current = await store.update(operationId, {
+          status: "QUEUED",
+          result: { message },
+        });
+        continue;
+      }
+
+      current = await store.update(operationId, {
+        status: "RECONCILIATION_REQUIRED",
+        result: { message },
+        terminalReason: message,
+      });
+
+      return NextResponse.json(
+        {
+          error: {
+            code: "MINT_SUBMISSION_FAILED",
+            message,
+          },
+          operation: serializeOperation(current),
         },
-        operation: serializeOperation(failed),
-      },
-      { status: 502 },
-    );
+        { status: 502 },
+      );
+    }
   }
+
+  return NextResponse.json({ operation: serializeOperation(current) });
 }
