@@ -10,7 +10,8 @@
     "test": "vitest",
     "test:watch": "vitest --watch",
     "test:e2e": "playwright test",
-    "test:e2e:report": "playwright show-report"
+    "test:e2e:report": "playwright show-report",
+    "test:e2e:onboarding": "playwright test e2e/cooperative-onboarding.spec.ts"
   },
   "dependencies": {
     "@coop/stellar": "workspace:*",
