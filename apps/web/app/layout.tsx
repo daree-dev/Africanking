@@ -9,6 +9,7 @@ import { ThemeProvider } from "@/lib/theme-context"
 import { I18nProvider } from "@/lib/i18n-context"
 import { Toaster } from "@/components/ui/sonner"
 import { TransactionIntentProvider } from "@/components/transaction-intent-provider"
+import { WalletChangeAlert } from "@/components/wallet-change-alert"
 
 const ibmPlexSans = IBM_Plex_Sans({
   subsets: ["latin"],
@@ -44,6 +45,7 @@ export default function RootLayout({
             <WalletProvider>
               <AuthProvider>
                 <TransactionIntentProvider>{children}</TransactionIntentProvider>
+                <WalletChangeAlert />
               </AuthProvider>
             </WalletProvider>
           </I18nProvider>

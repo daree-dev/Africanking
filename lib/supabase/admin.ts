@@ -7,11 +7,25 @@ import { createClient, type SupabaseClient } from "@supabase/supabase-js";
  * be imported into client bundles. Every privileged operation must go through
  * `withCooperativeAuth` (or an equivalent explicit authorization check) so
  * that cooperative/role membership is verified before touching the database.
+ *
+ * Deployment invariant (#206): `SUPABASE_SERVICE_ROLE_KEY` must only be set in
+ * server-side environments (never prefixed with `NEXT_PUBLIC_`), and this
+ * module must only be imported from server-only code (route handlers, server
+ * actions, scripts). RLS policies in `scripts/setup-rls.ts` and the migrations
+ * are the tenant boundary for anon/authenticated clients; the service role is
+ * reserved for server-side flows that have already verified cooperative
+ * membership.
  */
 
 if (typeof window !== "undefined") {
   throw new Error(
     "lib/supabase/admin.ts is server-only and must not be imported in the browser",
+  );
+}
+
+if (process.env.NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY) {
+  throw new Error(
+    "SUPABASE_SERVICE_ROLE_KEY must not be exposed via NEXT_PUBLIC_ prefix",
   );
 }
 

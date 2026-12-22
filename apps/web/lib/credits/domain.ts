@@ -32,6 +32,85 @@ export function canAllocate(credit: { status: string }, allocationCount: number)
   return deriveCreditStatus(credit, allocationCount) === "issued"
 }
 
+// ── Mint evidence (referential integrity) ─────────────────────────────────
+
+/**
+ * A mint log row must always point at the logical source operation that
+ * produced it (a reading, allocation, or credit operation) and at the Stellar
+ * transaction that confirmed it. Orphaned evidence is rejected here so the
+ * database constraints (see the mint_log migrations) and the domain agree.
+ */
+export const MINT_SOURCE_TYPES = ["reading", "allocation", "credit"] as const
+export type MintSourceType = (typeof MINT_SOURCE_TYPES)[number]
+
+export interface MintEvidence {
+  source_type: string
+  source_id: string | null | undefined
+  tx_hash: string | null | undefined
+  status?: string | null
+}
+
+export class MintEvidenceError extends Error {
+  constructor(message: string, readonly details: string[] = []) {
+    super(message)
+    this.name = "MintEvidenceError"
+  }
+}
+
+const STELLAR_TX_HASH_RE = /^[0-9a-f]{64}$/i
+
+export function isValidMintSourceType(value: string | null | undefined): value is MintSourceType {
+  return typeof value === "string" && (MINT_SOURCE_TYPES as readonly string[]).includes(value)
+}
+
+/** Stellar transaction hashes are 64 hex characters (32 bytes). */
+export function isValidTxHash(value: string | null | undefined): value is string {
+  return typeof value === "string" && STELLAR_TX_HASH_RE.test(value)
+}
+
+/**
+ * Validate a mint record before it is persisted. Failed attempts are allowed
+ * to carry no transaction hash (they are kept separately from confirmed mint
+ * history), but they still must reference a logical source operation.
+ */
+export function assertValidMintEvidence(evidence: MintEvidence): void {
+  const details: string[] = []
+  if (!isValidMintSourceType(evidence.source_type)) {
+    details.push(`source_type must be one of: ${MINT_SOURCE_TYPES.join(", ")}`)
+  }
+  if (!evidence.source_id || !evidence.source_id.trim()) {
+    details.push("source_id is required")
+  }
+  const isFailed = evidence.status === "failed"
+  if (!isFailed) {
+    if (!isValidTxHash(evidence.tx_hash)) {
+      details.push("tx_hash must be a 64-character hex Stellar transaction hash")
+    }
+  } else if (evidence.tx_hash != null && evidence.tx_hash !== "" && !isValidTxHash(evidence.tx_hash)) {
+    details.push("tx_hash must be a 64-character hex Stellar transaction hash when present")
+  }
+  if (details.length > 0) throw new MintEvidenceError("Invalid mint evidence", details)
+}
+
+/**
+ * Confirmed mint history may only contain one row per Stellar transaction
+ * hash; failed attempts are excluded from this uniqueness rule.
+ */
+export function assertUniqueConfirmedTxHashes(rows: MintEvidence[]): void {
+  const seen = new Set<string>()
+  const duplicates: string[] = []
+  for (const row of rows) {
+    if (row.status === "failed") continue
+    const hash = (row.tx_hash ?? "").toLowerCase()
+    if (!hash) continue
+    if (seen.has(hash)) duplicates.push(hash)
+    else seen.add(hash)
+  }
+  if (duplicates.length > 0) {
+    throw new MintEvidenceError("Duplicate confirmed transaction hash", [...new Set(duplicates)])
+  }
+}
+
 // ── Allocation ────────────────────────────────────────────────────────────
 
 /**

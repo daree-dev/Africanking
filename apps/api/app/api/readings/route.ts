@@ -8,6 +8,15 @@ import { safeDbError, safeCatchError } from "@/lib/errors/safe-error"
 import { computeEnergyQuantities, EnergyCalculationError } from "@/lib/domain/energy-calculations"
 // Issue #7 — provenance state transitions
 import { assertValidStateTransition, ProvenanceError } from "@/lib/domain/reading-provenance"
+// Issues #174/#175 — timestamp integrity, interval bounds, precision and physical bounds
+import {
+  normalizeReadingTimestamp,
+  validateIntervalBounds,
+  checkMeterOverlap,
+  validateEnergyPrecisionAndBounds,
+  TimestampIntegrityError,
+  EnergyPrecisionError,
+} from "@/lib/domain/reading-validation"
 
 function getNetInjectedKwh(kwhGenerated: number, kwhSelfConsumed: number) {
   return Math.max(0, kwhGenerated - kwhSelfConsumed)
@@ -118,6 +127,47 @@ export async function POST(req: NextRequest) {
 
     const kwhInjected = energyResult.kwh_net_surplus
 
+    // Issue #175 — validate precision, units and physical bounds explicitly.
+    // Never round or clamp silently; return a 400 with the specific reason.
+    try {
+      validateEnergyPrecisionAndBounds({
+        kwh_generated: energyResult.kwh_generated,
+        kwh_self_consumed: energyResult.kwh_self_consumed ?? null,
+        kwh_injected: kwhInjected,
+        power_watts: power_watts ?? null,
+        interval_minutes: interval_minutes ?? 15,
+      })
+    } catch (err) {
+      if (err instanceof EnergyPrecisionError) {
+        return NextResponse.json(
+          { error: err.message, code: err.code, details: err.details ?? null },
+          { status: 400 }
+        )
+      }
+      throw err
+    }
+
+    // Issue #174 — normalize the measurement timestamp to UTC while retaining
+    // the original source value and offset for traceability.
+    let normalizedTimestamp: {
+      utc: string
+      sourceValue: string
+      sourceOffset: string | null
+    } | null = null
+    if (reading_timestamp) {
+      try {
+        normalizedTimestamp = normalizeReadingTimestamp(reading_timestamp)
+      } catch (err) {
+        if (err instanceof TimestampIntegrityError) {
+          return NextResponse.json(
+            { error: err.message, code: err.code, details: err.details ?? null },
+            { status: 400 }
+          )
+        }
+        throw err
+      }
+    }
+
     let prosumerId: string | null = null
     let coopId: string | null = cooperative_id ?? null
 
@@ -176,6 +226,27 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Access denied" }, { status: 403 })
     }
 
+    // Issue #174 — validate the configured interval bounds and reject
+    // out-of-window timestamps with an administrator-visible reason.
+    const effectiveIntervalMinutes = interval_minutes ?? 15
+    if (normalizedTimestamp) {
+      try {
+        validateIntervalBounds({
+          utcTimestamp: normalizedTimestamp.utc,
+          intervalMinutes: effectiveIntervalMinutes,
+          cooperativeId: coopId,
+        })
+      } catch (err) {
+        if (err instanceof TimestampIntegrityError) {
+          return NextResponse.json(
+            { error: err.message, code: err.code, details: err.details ?? null },
+            { status: 400 }
+          )
+        }
+        throw err
+      }
+    }
+
     // Check for duplicate reading on the same date
     if (prosumerId && reading_date) {
       const { data: existing } = await supabase
@@ -190,6 +261,27 @@ export async function POST(req: NextRequest) {
           { error: "A reading already exists for this prosumer on this date" },
           { status: 409 }
         )
+      }
+    }
+
+    // Issue #174 — enforce per-meter overlap behavior.  Overlapping intervals
+    // for the same meter are rejected with an explicit reason so cooperative
+    // administrators can see why the reading was not accepted.
+    if (meter_id && normalizedTimestamp) {
+      try {
+        await checkMeterOverlap({
+          meterId: meter_id,
+          utcTimestamp: normalizedTimestamp.utc,
+          intervalMinutes: effectiveIntervalMinutes,
+        })
+      } catch (err) {
+        if (err instanceof TimestampIntegrityError) {
+          return NextResponse.json(
+            { error: err.message, code: err.code, details: err.details ?? null },
+            { status: 409 }
+          )
+        }
+        throw err
       }
     }
 
@@ -223,15 +315,19 @@ export async function POST(req: NextRequest) {
         kwh_self_consumed: energyResult.kwh_self_consumed ?? null,
         kwh_net_surplus: kwhInjected,
         power_watts: power_watts ?? null,
-        interval_minutes: interval_minutes ?? 15,
+        interval_minutes: effectiveIntervalMinutes,
         reading_date: reading_date ?? null,
-        reading_timestamp: reading_timestamp ?? null,
+        reading_timestamp: normalizedTimestamp?.utc ?? reading_timestamp ?? null,
+        // Issue #174 — retain the original source value and offset for traceability
+        reading_timestamp_source: normalizedTimestamp?.sourceValue ?? reading_timestamp ?? null,
+        reading_timestamp_offset: normalizedTimestamp?.sourceOffset ?? null,
         // Issue #7 — provenance fields
         source: sourceType,
         source_type: sourceType,
         source_id: meter_id ?? (stellar_address ?? null),
         ingestion_time: new Date().toISOString(),
-        measurement_time: reading_timestamp ?? reading_date ?? new Date().toISOString(),
+        measurement_time:
+          normalizedTimestamp?.utc ?? reading_timestamp ?? reading_date ?? new Date().toISOString(),
         verification_state: "pending",
         status: "pending",
       })

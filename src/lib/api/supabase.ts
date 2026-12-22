@@ -187,6 +187,115 @@ export async function withDependencyResilience<T>(
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
 const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 
+/**
+ * Identity model for Supabase access (see #206 / scripts/setup-rls.ts).
+ *
+ * - `anon`: public, unauthenticated browser client. Subject to RLS as the
+ *   `anon` role; must never be used for tenant-scoped writes.
+ * - `member`: authenticated cooperative member client. Carries the user's
+ *   access token so RLS policies evaluate `auth.uid()` and tenant membership.
+ * - `admin`: cooperative admin client. Same authenticated identity, but the
+ *   caller is expected to be a cooperative admin (enforced in the database by
+ *   RLS policies, not by trusting the client).
+ * - `service`: server-only service-role client. Bypasses RLS and must never be
+ *   imported into browser bundles or returned to clients.
+ */
+
+export type SupabaseIdentity = 'anon' | 'member' | 'admin' | 'service';
+
+const isBrowser = typeof window !== 'undefined';
+
+function requireEnv(name: string, value: string | undefined): string {
+  if (!value) {
+    throw new Error(`Missing required Supabase environment variable: ${name}`);
+  }
+  return value;
+}
+
+/**
+ * Create an anonymous (public) Supabase client. Safe for browser use.
+ */
+export function createAnonClient(): SupabaseClient {
+  return createClient(
+    requireEnv('NEXT_PUBLIC_SUPABASE_URL', supabaseUrl),
+    requireEnv('NEXT_PUBLIC_SUPABASE_ANON_KEY', supabaseAnonKey),
+    { auth: { persistSession: false, autoRefreshToken: false } },
+  );
+}
+
+/**
+ * Create an authenticated client bound to a user's access token. RLS policies
+ * evaluate `auth.uid()` from this token, so tenant boundaries are enforced in
+ * the database.
+ */
+export function createAuthenticatedClient(accessToken: string): SupabaseClient {
+  if (!accessToken) {
+    throw new Error('createAuthenticatedClient requires a non-empty access token');
+  }
+  return createClient(
+    requireEnv('NEXT_PUBLIC_SUPABASE_URL', supabaseUrl),
+    requireEnv('NEXT_PUBLIC_SUPABASE_ANON_KEY', supabaseAnonKey),
+    {
+      auth: { persistSession: false, autoRefreshToken: false },
+      global: { headers: { Authorization: `Bearer ${accessToken}` } },
+    },
+  );
+}
+
+/**
+ * Create a server-only service-role client. This bypasses RLS and must only be
+ * used in server-side code (route handlers, server actions, jobs). It throws in
+ * browser environments to prevent accidental bundling/exposure.
+ */
+export function createServiceRoleClient(): SupabaseClient {
+  if (isBrowser) {
+    throw new Error(
+      'createServiceRoleClient must not be called in the browser; service-role access is server-only.',
+    );
+  }
+  const serviceRoleKey = requireEnv(
+    'SUPABASE_SERVICE_ROLE_KEY',
+    process.env.SUPABASE_SERVICE_ROLE_KEY,
+  );
+  return createClient(requireEnv('NEXT_PUBLIC_SUPABASE_URL', supabaseUrl), serviceRoleKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
+
+/**
+ * Resolve a client for the requested identity. `member` and `admin` require an
+ * access token; `service` is server-only.
+ */
+export function getSupabaseClient(
+  identity: 'anon',
+): SupabaseClient;
+export function getSupabaseClient(
+  identity: 'member' | 'admin',
+  accessToken: string,
+): SupabaseClient;
+export function getSupabaseClient(identity: 'service'): SupabaseClient;
+export function getSupabaseClient(
+  identity: SupabaseIdentity,
+  accessToken?: string,
+): SupabaseClient {
+  switch (identity) {
+    case 'anon':
+      return createAnonClient();
+    case 'member':
+    case 'admin':
+      return createAuthenticatedClient(accessToken ?? '');
+    case 'service':
+      return createServiceRoleClient();
+    default:
+      throw new Error(`Unknown Supabase identity: ${String(identity)}`);
+  }
+}
+
+/**
+ * Default client is the anonymous public client. Tenant-scoped operations must
+ * use `getSupabaseClient('member' | 'admin', token)` or the server-only
+ * service-role client.
+ */
 export const supabase: SupabaseClient = createClient(supabaseUrl ?? '', supabaseAnonKey ?? '');
 
 export default supabase;

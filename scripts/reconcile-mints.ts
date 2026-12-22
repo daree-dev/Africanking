@@ -7,8 +7,11 @@
  *   npx tsx scripts/reconcile-mints.ts --apply         # apply safe derived-state repairs
  *   npx tsx scripts/reconcile-mints.ts --json          # machine-readable report
  *   npx tsx scripts/reconcile-mints.ts --kind=certificate --limit=100
+ *   npx tsx scripts/reconcile-mints.ts --tenant=<uuid> # scope integrity sweep to one tenant
+ *   npx tsx scripts/reconcile-mints.ts --integrity-only # skip RPC evidence checks
+ *   npx tsx scripts/reconcile-mints.ts --skip-integrity # skip the #204 integrity sweep
  *
- * Exit codes: 0 = all consistent, 1 = error, 2 = mismatches found.
+ * Exit codes: 0 = all consistent, 1 = error, 2 = mismatches or orphaned rows found.
  * See docs/operations/mint-reconciliation.md.
  */
 
@@ -18,6 +21,10 @@ import * as StellarSdk from "@stellar/stellar-sdk"
 import { assertNetwork, fetchTransactionEvidence } from "../apps/web/lib/reconciliation/evidence"
 import { formatOperation, runReconciliation } from "../apps/web/lib/reconciliation/runner"
 import type { MintRecord } from "../apps/web/lib/reconciliation/types"
+import {
+  formatIntegrityRow,
+  runMintIntegrityReconciliation,
+} from "../apps/web/lib/reconciliation/integrity"
 
 config({ path: process.env.ENV_FILE || "apps/api/.env.local" })
 
@@ -49,6 +56,9 @@ async function main() {
   const kindArg = arg("kind")
   const kinds = kindArg ? (kindArg.split(",") as MintRecord["kind"][]) : undefined
   const limit = arg("limit") ? Number(arg("limit")) : undefined
+  const tenantId = arg("tenant")
+  const integrityOnly = arg("integrity-only") === "true"
+  const skipIntegrity = arg("skip-integrity") === "true"
 
   const network = process.env.NEXT_PUBLIC_STELLAR_NETWORK || "TESTNET"
   const passphrase = PASSPHRASES[network]
@@ -61,29 +71,59 @@ async function main() {
 
   const supabase = createClient(required("NEXT_PUBLIC_SUPABASE_URL"), required("SUPABASE_SERVICE_ROLE_KEY"))
 
-  const report = await runReconciliation({
-    supabase,
-    fetchEvidence: (hash) => fetchTransactionEvidence(server, hash),
-    defaultContract,
-    apply,
-    actor: `reconcile-mints:${process.env.USER || "operator"}`,
-    kinds,
-    limit,
-  })
+  const report = integrityOnly
+    ? null
+    : await runReconciliation({
+        supabase,
+        fetchEvidence: (hash) => fetchTransactionEvidence(server, hash),
+        defaultContract,
+        apply,
+        actor: `reconcile-mints:${process.env.USER || "operator"}`,
+        kinds,
+        limit,
+      })
+
+  // Referential-integrity sweep (#204): orphaned/mismatched mint rows and
+  // failed-attempt evidence kept separate from confirmed mint history.
+  const integrity = skipIntegrity
+    ? null
+    : await runMintIntegrityReconciliation({
+        supabase,
+        tenantId,
+        limit,
+      })
 
   if (json) {
-    console.log(JSON.stringify(report, null, 2))
+    console.log(JSON.stringify({ report, integrity }, null, 2))
   } else {
-    console.log(`Mint reconciliation (${report.mode}) — network ${network}, rpc ${rpcUrl}\n`)
-    for (const op of report.operations) console.log(formatOperation(op) + "\n")
-    console.log("Summary:", report.summary)
-    if (!apply && report.operations.some((o) => o.repair)) {
-      console.log("\nDry-run only. Re-run with --apply to perform the listed repairs.")
+    if (report) {
+      console.log(`Mint reconciliation (${report.mode}) — network ${network}, rpc ${rpcUrl}\n`)
+      for (const op of report.operations) console.log(formatOperation(op) + "\n")
+      console.log("Summary:", report.summary)
+      if (!apply && report.operations.some((o) => o.repair)) {
+        console.log("\nDry-run only. Re-run with --apply to perform the listed repairs.")
+      }
+    }
+    if (integrity) {
+      console.log(
+        `\nMint referential integrity${tenantId ? ` (tenant ${tenantId})` : " (all tenants)"} — ` +
+          `${integrity.orphaned.length} orphaned, ${integrity.mismatched.length} mismatched, ` +
+          `${integrity.failedAttempts.length} failed-attempt rows\n`,
+      )
+      for (const row of integrity.orphaned) console.log(formatIntegrityRow("orphaned", row))
+      for (const row of integrity.mismatched) console.log(formatIntegrityRow("mismatched", row))
+      for (const row of integrity.failedAttempts) console.log(formatIntegrityRow("failed_attempt", row))
+      console.log("Integrity summary:", integrity.summary)
     }
   }
 
-  const mismatched = report.operations.some((o) => o.verdict !== "consistent" && o.verdict !== "not_submitted")
-  process.exit(mismatched ? 2 : 0)
+  const mismatched = report
+    ? report.operations.some((o) => o.verdict !== "consistent" && o.verdict !== "not_submitted")
+    : false
+  const integrityBroken = integrity
+    ? integrity.orphaned.length > 0 || integrity.mismatched.length > 0
+    : false
+  process.exit(mismatched || integrityBroken ? 2 : 0)
 }
 
 main().catch((err) => {

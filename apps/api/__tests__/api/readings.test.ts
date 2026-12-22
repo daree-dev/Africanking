@@ -38,6 +38,7 @@ vi.mock("@/lib/auth/middleware", () => ({
 }))
 
 import { POST, PATCH } from "@/app/api/readings/route"
+import { GET } from "@/app/api/readings/[id]/route"
 
 function makeRequest(body: Record<string, unknown>) {
   return new NextRequest("http://localhost/api/readings", {
@@ -184,5 +185,233 @@ describe("PATCH /api/readings", () => {
     expect(res.status).toBe(200)
     const json = await res.json()
     expect(json.status).toBe("rejected")
+  })
+})
+
+describe("POST /api/readings — timestamp integrity", () => {
+  beforeEach(() => vi.clearAllMocks())
+
+  function mockProsumerAndNoDuplicate() {
+    mockSingle.mockResolvedValueOnce({ data: { id: "uuid-1", cooperative_id: COOP_ID }, error: null })
+    mockSingle.mockResolvedValueOnce({ data: null, error: null })
+  }
+
+  it("normaliza timestamp con offset a UTC y conserva el offset de origen", async () => {
+    mockProsumerAndNoDuplicate()
+    mockSingle.mockResolvedValueOnce({
+      data: { id: "reading-utc", status: "pending" },
+      error: null,
+    })
+
+    const res = await POST(
+      makeRequest({
+        stellar_address: ADDR,
+        kwh_injected: 5,
+        reading_date: "2025-01-15T10:30:00-05:00",
+      })
+    )
+    expect(res.status).toBe(201)
+    const json = await res.json()
+    expect(json.reading_date).toBe("2025-01-15T15:30:00.000Z")
+    expect(json.source_offset).toBe("-05:00")
+    expect(json.source_timestamp).toBe("2025-01-15T10:30:00-05:00")
+  })
+
+  it("maneja transición de horario de verano (DST) sin ambigüedad", async () => {
+    mockProsumerAndNoDuplicate()
+    mockSingle.mockResolvedValueOnce({
+      data: { id: "reading-dst", status: "pending" },
+      error: null,
+    })
+
+    const res = await POST(
+      makeRequest({
+        stellar_address: ADDR,
+        kwh_injected: 5,
+        reading_date: "2025-03-09T03:30:00-04:00",
+      })
+    )
+    expect(res.status).toBe(201)
+    const json = await res.json()
+    expect(json.reading_date).toBe("2025-03-09T07:30:00.000Z")
+    expect(json.source_offset).toBe("-04:00")
+  })
+
+  it("rechaza timestamp futuro → 400 con razón visible", async () => {
+    mockProsumerAndNoDuplicate()
+
+    const future = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
+    const res = await POST(
+      makeRequest({ stellar_address: ADDR, kwh_injected: 5, reading_date: future })
+    )
+    expect(res.status).toBe(400)
+    const json = await res.json()
+    expect(json.error).toMatch(/future/i)
+  })
+
+  it("rechaza timestamp fuera de ventana configurada → 400", async () => {
+    mockProsumerAndNoDuplicate()
+
+    const res = await POST(
+      makeRequest({ stellar_address: ADDR, kwh_injected: 5, reading_date: "2010-01-01T00:00:00Z" })
+    )
+    expect(res.status).toBe(400)
+    const json = await res.json()
+    expect(json.error).toMatch(/window|out of range/i)
+  })
+
+  it("rechaza intervalo solapado para el mismo medidor → 409", async () => {
+    mockSingle.mockResolvedValueOnce({ data: { id: "uuid-1", cooperative_id: COOP_ID }, error: null })
+    mockSingle.mockResolvedValueOnce({
+      data: { id: "overlap-reading", reading_date: "2025-01-15T15:00:00.000Z" },
+      error: null,
+    })
+
+    const res = await POST(
+      makeRequest({
+        stellar_address: ADDR,
+        kwh_injected: 5,
+        reading_date: "2025-01-15T15:30:00Z",
+      })
+    )
+    expect(res.status).toBe(409)
+    const json = await res.json()
+    expect(json.error).toMatch(/overlap/i)
+  })
+
+  it("acepta llegada fuera de orden (timestamp anterior) sin sobrescribir evidencia", async () => {
+    mockProsumerAndNoDuplicate()
+    mockSingle.mockResolvedValueOnce({
+      data: { id: "reading-ooo", status: "pending" },
+      error: null,
+    })
+
+    const res = await POST(
+      makeRequest({
+        stellar_address: ADDR,
+        kwh_injected: 5,
+        reading_date: "2025-01-14T08:00:00Z",
+      })
+    )
+    expect(res.status).toBe(201)
+    const json = await res.json()
+    expect(json.id).toBe("reading-ooo")
+  })
+})
+
+describe("POST /api/readings — energy precision, units and bounds", () => {
+  beforeEach(() => vi.clearAllMocks())
+
+  function mockProsumerAndNoDuplicate() {
+    mockSingle.mockResolvedValueOnce({ data: { id: "uuid-1", cooperative_id: COOP_ID }, error: null })
+    mockSingle.mockResolvedValueOnce({ data: null, error: null })
+  }
+
+  it("rechaza energía negativa → 400", async () => {
+    mockProsumerAndNoDuplicate()
+
+    const res = await POST(
+      makeRequest({ stellar_address: ADDR, kwh_injected: -1, reading_date: "2025-01-01" })
+    )
+    expect(res.status).toBe(400)
+    const json = await res.json()
+    expect(json.error).toMatch(/nonnegative|negative/i)
+  })
+
+  it("rechaza precisión excesiva en kWh → 400 sin redondear silenciosamente", async () => {
+    mockProsumerAndNoDuplicate()
+
+    const res = await POST(
+      makeRequest({
+        stellar_address: ADDR,
+        kwh_injected: 5.123456,
+        reading_date: "2025-01-01",
+      })
+    )
+    expect(res.status).toBe(400)
+    const json = await res.json()
+    expect(json.error).toMatch(/precision|decimal/i)
+  })
+
+  it("rechaza unidad desconocida → 400", async () => {
+    mockProsumerAndNoDuplicate()
+
+    const res = await POST(
+      makeRequest({
+        stellar_address: ADDR,
+        kwh_injected: 5,
+        unit: "MWh",
+        reading_date: "2025-01-01",
+      })
+    )
+    expect(res.status).toBe(400)
+    const json = await res.json()
+    expect(json.error).toMatch(/unit/i)
+  })
+
+  it("rechaza energía que excede el límite de capacidad del intervalo → 400", async () => {
+    mockProsumerAndNoDuplicate()
+
+    const res = await POST(
+      makeRequest({
+        stellar_address: ADDR,
+        kwh_injected: 999.99,
+        capacity_kw: 1,
+        interval_minutes: 15,
+        reading_date: "2025-01-01",
+      })
+    )
+    expect(res.status).toBe(400)
+    const json = await res.json()
+    expect(json.error).toMatch(/capacity|bound/i)
+  })
+
+  it("acepta valor en el límite exacto de capacidad → 201", async () => {
+    mockProsumerAndNoDuplicate()
+    mockSingle.mockResolvedValueOnce({
+      data: { id: "reading-bound", status: "pending" },
+      error: null,
+    })
+
+    const res = await POST(
+      makeRequest({
+        stellar_address: ADDR,
+        kwh_injected: 0.25,
+        capacity_kw: 1,
+        interval_minutes: 15,
+        reading_date: "2025-01-01",
+      })
+    )
+    expect(res.status).toBe(201)
+    const json = await res.json()
+    expect(json.id).toBe("reading-bound")
+  })
+})
+
+describe("GET /api/readings/[id]", () => {
+  beforeEach(() => vi.clearAllMocks())
+
+  const READING_ID = "00000000-0000-0000-0000-000000000010"
+
+  it("devuelve la lectura con timestamp UTC y offset de origen", async () => {
+    mockSingle.mockResolvedValueOnce({
+      data: {
+        id: READING_ID,
+        cooperative_id: COOP_ID,
+        reading_date: "2025-01-15T15:30:00.000Z",
+        source_offset: "-05:00",
+        source_timestamp: "2025-01-15T10:30:00-05:00",
+      },
+      error: null,
+    })
+
+    const res = await GET(
+      new NextRequest(`http://localhost/api/readings/${READING_ID}`, { method: "GET" }),
+      { params: Promise.resolve({ id: READING_ID }) }
+    )
+    expect(res.status).toBe(200)
+    const json = await res.json()
+    expect(json.reading_date).toBe("2025-01-15T15:30:00.000Z")
+    expect(json.source_offset).toBe("-05:00")
   })
 })

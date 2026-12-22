@@ -190,6 +190,45 @@ npx tsx scripts/setup-db.ts
 
 Requiere `NEXT_PUBLIC_SUPABASE_URL` y `SUPABASE_SERVICE_ROLE_KEY` en `apps/web/.env.local`, y la función `exec_sql` creada en Supabase (ver script para detalle).
 
+### Migraciones ordenadas y RLS (#204 / #205 / #206)
+
+Las migraciones viven en `supabase/migrations/` y se aplican en orden lexicográfico. Antes de desplegar, verificar que cada tabla de tenant tenga RLS habilitado y políticas esperadas:
+
+```bash
+# Aplicar migraciones en orden (entorno local / staging)
+npx tsx scripts/setup-db.ts --migrations
+
+# Verificar invariante de RLS (falla si alguna tabla de tenant carece de política)
+npx tsx scripts/setup-rls.ts --check
+```
+
+`scripts/setup-rls.ts --check` es un chequeo de despliegue obligatorio: falla con exit code distinto de 0 si una tabla de tenant no tiene RLS habilitado o le falta una política esperada. El `service_role` key solo puede usarse en código de servidor (`apps/web/src/app/api/**`, scripts); nunca debe exponerse en bundles de navegador.
+
+#### Rollout / rollback
+
+- **Rollout:** aplicar migraciones en orden en staging, correr `--check`, luego correr los tests de RLS y de integridad referencial antes de promover a producción.
+- **Rollback:** cada migración incluye su bloque de reversión documentado en el encabezado del archivo. En caso de conflicto de datos (p. ej. `mint_log` huérfanos o `prosumers` duplicados), ejecutar primero la query de reconciliación y resolver los conflictos reportados antes de revertir.
+
+### Tests de integridad referencial y RLS (#204 / #205 / #206)
+
+```bash
+# #204 — mint_log: referencias inválidas, tx hash duplicado, reconciliación
+cd apps/web && pnpm test -- mint-log-integrity
+
+# #205 — member/prosumers: wallets duplicadas, múltiples membresías,
+#        referencias a cooperativa faltantes, rollback de migración
+cd apps/web && pnpm test -- member-migration
+
+# #206 — RLS: identidades anon, authenticated member, cooperative admin, service-role
+cd apps/web && pnpm test -- rls-policies
+```
+
+| Suite | Qué valida |
+|-------|------------|
+| `mint-log-integrity` | Rechazo de `reading_id`/`allocation_id`/`credit_id` inválidos; unicidad de `tx_hash`; evidencia de intentos fallidos separada del historial confirmado; query de reconciliación contra estados de transacción simulados (pending/confirmed/failed) |
+| `member-migration` | Migración de `prosumers` legacy a `members` canónico; reporte explícito de conflictos (wallets duplicadas, múltiples membresías, `cooperative_id` faltante); rollback limpio; lecturas backward-compatible dentro del período de sunset documentado |
+| `rls-policies` | Acceso cross-tenant denegado para `anon` y `authenticated`; `cooperative admin` limitado a su cooperativa; `service_role` con acceso completo solo desde servidor; verificación de que toda tabla de tenant tiene política |
+
 ---
 
 ## Tablas en Supabase

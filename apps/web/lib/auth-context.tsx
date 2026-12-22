@@ -18,14 +18,25 @@ interface AuthContextType {
   login: (walletAddress?: string) => Promise<void>
   logout: () => Promise<void>
   refreshSession: () => Promise<void>
+  walletAlert: {
+    type: "account_changed" | "network_changed"
+    previousValue?: string
+    newValue?: string
+  } | null
+  dismissWalletAlert: () => void
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined)
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const { address, isConnected, kit, disconnectWallet } = useWallet()
+  const { address, isConnected, kit, disconnectWallet, onWalletEvent } = useWallet()
   const [session, setSession] = useState<AuthSession | null>(null)
   const [isLoading, setIsLoading] = useState(true)
+  const [walletAlert, setWalletAlert] = useState<{
+    type: "account_changed" | "network_changed"
+    previousValue?: string
+    newValue?: string
+  } | null>(null)
 
   // Check existing session on mount
   useEffect(() => {
@@ -53,13 +64,34 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     checkSession()
   }, [])
 
-  // Auto-logout if wallet is connected but address doesn't match session
+  // Handle wallet changes: account switch requires session refresh, network switch requires logout
   useEffect(() => {
-    if (!isLoading && session && isConnected && address && address !== session.stellar_address) {
-      setSession(null)
-      fetch("/api/auth/logout", { method: "POST" }).catch(() => {})
-    }
-  }, [address, isConnected, session, isLoading])
+    const unsubscribe = onWalletEvent((event) => {
+      if (event.type === "account_changed") {
+        // User switched accounts — refresh session but keep UI open
+        setWalletAlert({
+          type: "account_changed",
+          previousValue: event.previousAddress,
+          newValue: event.newAddress,
+        })
+        // Trigger silent session refresh
+        refreshSession().catch(() => {
+          // If refresh fails, session becomes invalid on next operation
+          setSession(null)
+        })
+      } else if (event.type === "network_changed") {
+        // User switched networks — invalidate session (network-scoped)
+        setWalletAlert({
+          type: "network_changed",
+          previousValue: event.previousNetwork || "unknown",
+          newValue: event.newNetwork || "unknown",
+        })
+        // Logout but don't disconnect wallet
+        setSession(null)
+      }
+    })
+    return unsubscribe
+  }, [onWalletEvent])
 
   const login = useCallback(async (walletAddress?: string) => {
     const addr = walletAddress || address
@@ -128,6 +160,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     disconnectWallet()
   }, [disconnectWallet])
 
+  const dismissWalletAlert = useCallback(() => {
+    setWalletAlert(null)
+  }, [])
+
   return (
     <AuthContext.Provider
       value={{
@@ -137,6 +173,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         login,
         logout,
         refreshSession,
+        walletAlert,
+        dismissWalletAlert,
       }}
     >
       {children}

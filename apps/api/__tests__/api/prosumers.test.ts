@@ -2,9 +2,11 @@ import { describe, it, expect, vi, beforeEach } from "vitest"
 import { NextRequest } from "next/server"
 
 const ADDR = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+const OTHER_ADDR = "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
 const COOP_ID = "00000000-0000-0000-0000-000000000001"
+const OTHER_COOP_ID = "00000000-0000-0000-0000-000000000002"
 
-const { mockSingle, mockOrder, mockIn, mockFrom } = vi.hoisted(() => {
+const { mockSingle, mockOrder, mockIn, mockFrom, mockRequireAuth } = vi.hoisted(() => {
   const mockSingle = vi.fn()
   const mockIn = vi.fn(() => ({ data: [], error: null }))
   const mockOrder = vi.fn(() => ({ data: [], error: null, in: mockIn }))
@@ -19,7 +21,12 @@ const { mockSingle, mockOrder, mockIn, mockFrom } = vi.hoisted(() => {
     }),
     insert: mockInsert,
   }))
-  return { mockSingle, mockOrder, mockIn, mockFrom }
+  const mockRequireAuth = vi.fn(async () => ({
+    sub: ADDR,
+    cooperative_ids: [COOP_ID],
+    admin_cooperative_ids: [COOP_ID],
+  }))
+  return { mockSingle, mockOrder, mockIn, mockFrom, mockRequireAuth }
 })
 
 vi.mock("@/lib/supabase", () => ({
@@ -27,11 +34,7 @@ vi.mock("@/lib/supabase", () => ({
 }))
 
 vi.mock("@/lib/auth/middleware", () => ({
-  requireAuth: vi.fn(async () => ({
-    sub: ADDR,
-    cooperative_ids: [COOP_ID],
-    admin_cooperative_ids: [COOP_ID],
-  })),
+  requireAuth: mockRequireAuth,
   requireAdmin: vi.fn(async () => ({
     sub: ADDR,
     cooperative_ids: [COOP_ID],
@@ -90,5 +93,80 @@ describe("GET /api/prosumers", () => {
     expect(res.status).toBe(200)
     const json = await res.json()
     expect(json).toHaveLength(1)
+  })
+
+  it("mantiene lectura backward-compatible de filas legacy (sin member_id)", async () => {
+    const legacyRows = [
+      { id: "legacy-1", stellar_address: ADDR, name: "Legacy", cooperative_id: COOP_ID },
+    ]
+    mockIn.mockReturnValueOnce({ data: legacyRows, error: null })
+
+    const res = await GET(new NextRequest("http://localhost/api/prosumers"))
+    expect(res.status).toBe(200)
+    const json = await res.json()
+    expect(json).toHaveLength(1)
+    expect(json[0].stellar_address).toBe(ADDR)
+    expect(json[0].member_id).toBeUndefined()
+  })
+
+  it("aísla tenant: solo consulta cooperativas de la sesión", async () => {
+    mockIn.mockReturnValueOnce({ data: [], error: null })
+
+    const res = await GET(new NextRequest("http://localhost/api/prosumers"))
+    expect(res.status).toBe(200)
+    expect(mockIn).toHaveBeenCalledWith("cooperative_id", [COOP_ID])
+    expect(mockIn).not.toHaveBeenCalledWith("cooperative_id", [OTHER_COOP_ID])
+  })
+
+  it("rechaza acceso cross-tenant cuando la sesión no incluye la cooperativa", async () => {
+    mockRequireAuth.mockResolvedValueOnce({
+      sub: OTHER_ADDR,
+      cooperative_ids: [OTHER_COOP_ID],
+      admin_cooperative_ids: [OTHER_COOP_ID],
+    })
+    mockIn.mockReturnValueOnce({ data: [], error: null })
+
+    const res = await GET(new NextRequest("http://localhost/api/prosumers"))
+    expect(res.status).toBe(200)
+    expect(mockIn).toHaveBeenCalledWith("cooperative_id", [OTHER_COOP_ID])
+    expect(mockIn).not.toHaveBeenCalledWith("cooperative_id", [COOP_ID])
+  })
+})
+
+describe("#205 migración de prosumers legacy", () => {
+  beforeEach(() => vi.clearAllMocks())
+
+  it("reporta conflicto por wallet duplicada en la misma cooperativa", async () => {
+    const { detectMigrationConflicts } = await import("@/lib/members/migration")
+    const conflicts = detectMigrationConflicts([
+      { id: "p1", stellar_address: ADDR, cooperative_id: COOP_ID },
+      { id: "p2", stellar_address: ADDR, cooperative_id: COOP_ID },
+    ])
+    expect(conflicts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: "duplicate_wallet", cooperative_id: COOP_ID, wallet: ADDR }),
+      ])
+    )
+  })
+
+  it("reporta conflicto por referencia de cooperativa faltante", async () => {
+    const { detectMigrationConflicts } = await import("@/lib/members/migration")
+    const conflicts = detectMigrationConflicts([
+      { id: "p3", stellar_address: ADDR, cooperative_id: null },
+    ])
+    expect(conflicts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: "missing_cooperative", prosumer_id: "p3" }),
+      ])
+    )
+  })
+
+  it("permite múltiples membresías del mismo wallet en cooperativas distintas sin conflicto", async () => {
+    const { detectMigrationConflicts } = await import("@/lib/members/migration")
+    const conflicts = detectMigrationConflicts([
+      { id: "p4", stellar_address: ADDR, cooperative_id: COOP_ID },
+      { id: "p5", stellar_address: ADDR, cooperative_id: OTHER_COOP_ID },
+    ])
+    expect(conflicts).toHaveLength(0)
   })
 })

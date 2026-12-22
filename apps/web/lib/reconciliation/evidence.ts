@@ -10,6 +10,62 @@ import type { MintEvent, TransactionEvidence } from "./types"
 type RpcServer = Pick<StellarSdk.rpc.Server, "getTransaction" | "getNetwork">
 
 /**
+ * A row from the reconciliation view that joins mint_log rows to their source
+ * operation and transaction evidence. `status` distinguishes confirmed mint
+ * history from failed-attempt evidence and orphaned/mismatched rows.
+ */
+export type MintReconciliationRow = {
+  mint_log_id: string
+  tenant_id: string
+  operation_ref: string | null
+  operation_kind: "reading" | "allocation" | "credit" | null
+  transaction_hash: string | null
+  transaction_status: "SUCCESS" | "FAILED" | "NOT_FOUND" | null
+  reconciliation_status: "OK" | "ORPHANED_OPERATION" | "MISSING_TRANSACTION" | "MISMATCHED"
+}
+
+/**
+ * Classify a reconciliation row so callers can separate confirmed mint history
+ * (OK) from failed-attempt evidence and orphaned/mismatched rows.
+ */
+export function isConfirmedMint(row: MintReconciliationRow): boolean {
+  return row.reconciliation_status === "OK" && row.transaction_status === "SUCCESS"
+}
+
+export function isFailedAttempt(row: MintReconciliationRow): boolean {
+  return row.transaction_status === "FAILED" || row.transaction_status === "NOT_FOUND"
+}
+
+export function isOrphanedOrMismatched(row: MintReconciliationRow): boolean {
+  return (
+    row.reconciliation_status === "ORPHANED_OPERATION" ||
+    row.reconciliation_status === "MISSING_TRANSACTION" ||
+    row.reconciliation_status === "MISMATCHED"
+  )
+}
+
+/**
+ * Partition reconciliation rows into confirmed mint history, failed-attempt
+ * evidence, and orphaned/mismatched rows. Failed attempts are preserved
+ * separately from confirmed history rather than being dropped.
+ */
+export function partitionReconciliationRows(rows: MintReconciliationRow[]): {
+  confirmed: MintReconciliationRow[]
+  failedAttempts: MintReconciliationRow[]
+  orphanedOrMismatched: MintReconciliationRow[]
+} {
+  const confirmed: MintReconciliationRow[] = []
+  const failedAttempts: MintReconciliationRow[] = []
+  const orphanedOrMismatched: MintReconciliationRow[] = []
+  for (const row of rows) {
+    if (isOrphanedOrMismatched(row)) orphanedOrMismatched.push(row)
+    else if (isConfirmedMint(row)) confirmed.push(row)
+    else if (isFailedAttempt(row)) failedAttempts.push(row)
+  }
+  return { confirmed, failedAttempts, orphanedOrMismatched }
+}
+
+/**
  * Decode a single contract event into a MintEvent, or null if it is not a
  * token `mint` event. Supports both the legacy SEP-41 shape
  * (topics: ["mint", to] / data: i128) and the struct-style shape
@@ -95,6 +151,8 @@ export async function fetchTransactionEvidence(
   }
 
   if (response.status === StellarSdk.rpc.Api.GetTransactionStatus.FAILED) {
+    // Failed attempts are preserved as evidence but never contribute to
+    // confirmed mint history.
     return { ...base, status: "FAILED", ledger: response.ledger, mint_events: [] }
   }
 

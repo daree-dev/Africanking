@@ -22,10 +22,13 @@ export async function POST(req: NextRequest) {
     if (!v.success) return v.response
     const { certificate_id, basis } = v.data
 
+    // Tenant boundary: scope the lookup to the cooperatives this admin manages
+    // so a cross-tenant certificate id is indistinguishable from a missing one.
     const { data: credit, error: creditError } = await supabase
       .from("certificates")
       .select("*")
       .eq("id", certificate_id)
+      .in("cooperative_id", session.admin_cooperative_ids)
       .single()
 
     if (creditError || !credit) {
@@ -74,6 +77,19 @@ export async function POST(req: NextRequest) {
       throw err
     }
 
+    // Every allocation row is a mint_log source operation reference, so each
+    // row must carry a valid, tenant-scoped member reference.
+    const memberIds = new Set((members ?? []).map((m) => m.id))
+    const invalidRow = plan.rows.find(
+      (row) => !row.prosumer_id || !memberIds.has(row.prosumer_id) || !row.stellar_address,
+    )
+    if (invalidRow) {
+      return NextResponse.json(
+        { error: "Allocation references an invalid cooperative member" },
+        { status: 400 },
+      )
+    }
+
     const { data: inserted, error: insertError } = await supabase
       .from("credit_allocations")
       .insert(
@@ -91,6 +107,23 @@ export async function POST(req: NextRequest) {
       )
       .select()
     if (insertError) return safeDbError(insertError)
+
+    // Confirm the persisted rows belong to this tenant before reporting success.
+    const allocationIds = (inserted ?? []).map((row) => row.id)
+    if (allocationIds.length > 0) {
+      const { data: verified, error: verifyError } = await supabase
+        .from("credit_allocations")
+        .select("id")
+        .in("id", allocationIds)
+        .eq("cooperative_id", credit.cooperative_id)
+      if (verifyError) return safeDbError(verifyError)
+      if ((verified?.length ?? 0) !== allocationIds.length) {
+        return NextResponse.json(
+          { error: "Allocation could not be verified for this cooperative" },
+          { status: 409 },
+        )
+      }
+    }
 
     auditLog({
       action: "allocate_credit",

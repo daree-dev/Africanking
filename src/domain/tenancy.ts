@@ -63,6 +63,115 @@ export interface AuditEvent {
 }
 
 /**
+ * Inventory of every tenant-scoped table and the access paths that must be
+ * covered by row-level security. This is the single source of truth used by
+ * scripts/setup-rls.ts and the deployment checks: a tenant table without an
+ * expected policy set is a deployment failure.
+ */
+export type TenantAccessPath = "select" | "insert" | "update" | "delete";
+
+export interface TenantTablePolicyExpectation {
+  table: string;
+  /** Column that carries the owning cooperative (tenant boundary). */
+  tenantColumn: string;
+  /** Access paths that must have an explicit least-privilege policy. */
+  requiredPaths: TenantAccessPath[];
+  /** Whether the table is readable by cooperative members (not just admins). */
+  memberReadable: boolean;
+}
+
+export const TENANT_TABLE_POLICIES: readonly TenantTablePolicyExpectation[] = [
+  {
+    table: "cooperatives",
+    tenantColumn: "id",
+    requiredPaths: ["select", "insert", "update", "delete"],
+    memberReadable: true,
+  },
+  {
+    table: "memberships",
+    tenantColumn: "cooperative_id",
+    requiredPaths: ["select", "insert", "update", "delete"],
+    memberReadable: true,
+  },
+  {
+    table: "meters",
+    tenantColumn: "cooperative_id",
+    requiredPaths: ["select", "insert", "update", "delete"],
+    memberReadable: true,
+  },
+  {
+    table: "readings",
+    tenantColumn: "cooperative_id",
+    requiredPaths: ["select", "insert", "update", "delete"],
+    memberReadable: true,
+  },
+  {
+    table: "credits",
+    tenantColumn: "cooperative_id",
+    requiredPaths: ["select", "insert", "update", "delete"],
+    memberReadable: true,
+  },
+  {
+    table: "audit_events",
+    tenantColumn: "cooperative_id",
+    requiredPaths: ["select", "insert"],
+    memberReadable: false,
+  },
+] as const;
+
+export function getTenantTablePolicy(
+  table: string,
+): TenantTablePolicyExpectation | undefined {
+  return TENANT_TABLE_POLICIES.find((entry) => entry.table === table);
+}
+
+/**
+ * Service-role credentials bypass RLS and therefore must never be reachable
+ * from browser bundles. Callers pass the runtime context they are executing
+ * in; anything other than server-side execution is rejected.
+ */
+export type ExecutionContext = "server" | "browser" | "edge";
+
+export function assertServiceRoleServerOnly(context: ExecutionContext): void {
+  if (context !== "server") {
+    throw new Error(
+      `Service-role access is restricted to server-only code (attempted in "${context}" context).`,
+    );
+  }
+}
+
+/**
+ * Enforce the tenant boundary for a database access path. Mirrors the RLS
+ * policies so application code and database policies agree on who may touch
+ * which rows.
+ */
+export function canAccessTenantTable(
+  principal: Principal,
+  memberships: Membership[],
+  table: string,
+  resourceCooperativeId: string,
+  path: TenantAccessPath,
+): boolean {
+  const expectation = getTenantTablePolicy(table);
+  if (expectation === undefined) {
+    return false;
+  }
+  if (!expectation.requiredPaths.includes(path)) {
+    return false;
+  }
+  if (principal.kind === "platform_admin") {
+    return true;
+  }
+  if (!canAccessResource(principal, memberships, resourceCooperativeId)) {
+    return false;
+  }
+  if (path === "select" && expectation.memberReadable) {
+    return true;
+  }
+  return canManageCooperative(principal, memberships, resourceCooperativeId);
+}
+
+/**
  * Derive the cooperative a principal is bound to from server-side membership
  * data. Client-supplied cooperative IDs are never trusted for authorization.
  */

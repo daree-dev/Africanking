@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server"
 import { supabase } from "@/lib/supabase"
+import { getAllDependencyStatuses } from "@/server/dependencies/resilience"
 
 const TIMEOUT_MS = 5000
 
@@ -26,6 +27,7 @@ export async function GET() {
         status: "unhealthy",
         dependencies: {
           database: "down",
+          external: getAllDependencyStatuses(),
         },
         timestamp: new Date().toISOString(),
       },
@@ -37,6 +39,7 @@ export async function GET() {
     status: "ready",
     dependencies: {
       database: "healthy",
+      external: getAllDependencyStatuses(),
     },
     timestamp: new Date().toISOString(),
   })

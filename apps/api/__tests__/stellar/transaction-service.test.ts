@@ -106,13 +106,38 @@ describe("transaction service", () => {
   })
 
   it("RPC unavailable before submission: RPC_UNAVAILABLE, retryable, nothing submitted", async () => {
-    const server = makeServer({ getAccount: vi.fn(async () => Promise.reject(new Error("ECONNRESET"))) })
+    const reset = Object.assign(new Error("connection reset"), { code: "ECONNRESET" })
+    const server = makeServer({ getAccount: vi.fn(async () => Promise.reject(reset)) })
     const err = await expectTxError(invoke(makeService(server)))
 
     expect(err.code).toBe("RPC_UNAVAILABLE")
     expect(err.retryable).toBe(true)
     expect(err.submitted).toBe(false)
     expect(server.getAccount).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([429, 503])("retries idempotent RPC reads after HTTP %s", async (status) => {
+    const server = makeServer({
+      getAccount: vi
+        .fn()
+        .mockRejectedValueOnce(Object.assign(new Error(`HTTP ${status}`), { status }))
+        .mockResolvedValue(new Account(signer.publicKey(), "100")),
+    })
+
+    await invoke(makeService(server))
+    expect(server.getAccount).toHaveBeenCalledTimes(2)
+  })
+
+  it("does not retry a non-retryable RPC 4xx read error", async () => {
+    const server = makeServer({
+      getAccount: vi.fn(async () => Promise.reject(Object.assign(new Error("invalid request"), { status: 400 }))),
+    })
+    const error = await expectTxError(invoke(makeService(server)))
+
+    expect(error.code).toBe("RPC_UNAVAILABLE")
+    expect(error.retryable).toBe(false)
+    expect(error.details).toMatchObject({ dependency_kind: "client_error", http_status: 400 })
+    expect(server.getAccount).toHaveBeenCalledTimes(1)
   })
 
   it("transient polling errors are retried within the bound", async () => {

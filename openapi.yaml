@@ -1,0 +1,308 @@
+openapi: 3.0.3
+info:
+  title: Cooperative Credits API
+  version: 1.0.0
+  description: |
+    API for cooperative-managed generation credits. Credits are assigned to
+    cooperative members; this API does not represent an external certificate
+    marketplace or I-REC/ESG certification.
+
+    ## Authentication
+    Two login flows are supported:
+
+    - **Wallet session**: the client requests a nonce, signs it with the member
+      wallet, and exchanges the signature for a session token.
+    - **Email session**: the client requests a magic link for a registered
+      member email and exchanges the one-time token for a session token.
+
+    Session tokens are sent as `Authorization: Bearer <token>`. Sessions expire
+    after the configured TTL (default 24h). A session is revoked immediately on
+    explicit logout, on password/email change, or when a cooperative admin
+    revokes the member. Revoked or expired tokens return `401` with code
+    `SESSION_EXPIRED` or `SESSION_REVOKED`; clients must restart the login flow.
+
+    ## Authorization
+    Roles are scoped per cooperative. A member may hold different roles in
+    different cooperatives.
+
+    | Action | member | operator | admin |
+    | --- | --- | --- | --- |
+    | Read own profile | yes | yes | yes |
+    | List cooperative credits | yes | yes | yes |
+    | Assign credits to members | no | yes | yes |
+    | Revoke a member session | no | no | yes |
+    | Manage cooperative settings | no | no | yes |
+
+    ## Errors
+    Errors use a stable envelope:
+
+    ```json
+    {
+      "error": {
+        "code": "INSUFFICIENT_ROLE",
+        "message": "Operator role required for this action",
+        "requestId": "req_01H..."
+      }
+    }
+    ```
+
+    Common codes and recovery:
+
+    - `INVALID_CREDENTIALS` (401): restart the wallet or email login flow.
+    - `SESSION_EXPIRED` (401): obtain a new session token.
+    - `SESSION_REVOKED` (401): contact a cooperative admin; do not retry.
+    - `INSUFFICIENT_ROLE` (403): request the required role from a cooperative admin.
+    - `NOT_FOUND` (404): verify the cooperative and resource identifiers.
+    - `VALIDATION_ERROR` (422): correct the request body per `message`.
+    - `RATE_LIMITED` (429): back off and retry after `Retry-After`.
+
+    ## Configuration
+    Public client configuration (safe to expose to browsers):
+
+    ```
+    API_BASE_URL=https://api.example.org
+    WALLET_CHAIN_ID=1
+    ```
+
+    Server-only secrets (never expose to clients or commit):
+
+    ```
+    SESSION_SIGNING_SECRET=<secret>
+    EMAIL_PROVIDER_API_KEY=<secret>
+    DATABASE_URL=<secret>
+    ```
+paths:
+  /auth/wallet/nonce:
+    post:
+      summary: Request a wallet login nonce
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [address]
+              properties:
+                address:
+                  type: string
+      responses:
+        '200':
+          description: Nonce issued
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  nonce:
+                    type: string
+                  expiresAt:
+                    type: string
+                    format: date-time
+        '422':
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /auth/wallet/verify:
+    post:
+      summary: Exchange a signed nonce for a session token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [address, signature]
+              properties:
+                address:
+                  type: string
+                signature:
+                  type: string
+      responses:
+        '200':
+          description: Session issued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+        '401':
+          description: Invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /auth/email/request:
+    post:
+      summary: Request an email magic link
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email:
+                  type: string
+                  format: email
+      responses:
+        '202':
+          description: Magic link sent if the email is registered
+        '429':
+          description: Rate limited
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /auth/email/verify:
+    post:
+      summary: Exchange an email magic-link token for a session token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+      responses:
+        '200':
+          description: Session issued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+        '401':
+          description: Invalid or expired token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /auth/logout:
+    post:
+      summary: Revoke the current session
+      security:
+        - bearerAuth: []
+      responses:
+        '204':
+          description: Session revoked
+        '401':
+          description: Session expired or revoked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /cooperatives/{cooperativeId}/credits:
+    get:
+      summary: List credits assigned to cooperative members
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: cooperativeId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Credits list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Credit'
+        '401':
+          description: Session expired or revoked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    post:
+      summary: Assign credits to a cooperative member
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: cooperativeId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [memberId, amount]
+              properties:
+                memberId:
+                  type: string
+                amount:
+                  type: number
+      responses:
+        '201':
+          description: Credit assigned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Credit'
+        '403':
+          description: Insufficient role
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    Session:
+      type: object
+      properties:
+        token:
+          type: string
+        expiresAt:
+          type: string
+          format: date-time
+    Credit:
+      type: object
+      properties:
+        id:
+          type: string
+        cooperativeId:
+          type: string
+        memberId:
+          type: string
+        amount:
+          type: number
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+            requestId:
+              type: string

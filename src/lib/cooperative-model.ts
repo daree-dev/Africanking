@@ -8,6 +8,166 @@
 
 export const OPERATING_MODEL_SCHEMA_VERSION = 1 as const;
 
+/**
+ * Canonical member identity / membership schema version (#205).
+ *
+ * Authentication identities (wallets, emails, ...) are separated from
+ * cooperative membership records so a single identity can be linked to one or
+ * more cooperatives without duplicating the member record.
+ */
+export const MEMBER_IDENTITY_SCHEMA_VERSION = 1 as const;
+
+/** Supported authentication identity providers for a member. */
+export type MemberIdentityProvider = "wallet" | "email" | "oauth";
+
+export interface MemberIdentity {
+  readonly provider: MemberIdentityProvider;
+  /** Normalized identifier, e.g. a lower-cased wallet address. */
+  readonly identifier: string;
+}
+
+/**
+ * Canonical member record. Identity is stored separately from cooperative
+ * membership so that one member may belong to multiple cooperatives.
+ */
+export interface CanonicalMember {
+  readonly schemaVersion: typeof MEMBER_IDENTITY_SCHEMA_VERSION;
+  readonly memberId: string;
+  readonly identities: readonly MemberIdentity[];
+  readonly displayName?: string;
+}
+
+/** A single cooperative membership relationship for a member. */
+export interface CooperativeMembership {
+  readonly memberId: string;
+  readonly cooperativeId: string;
+  readonly role: "member" | "admin" | "operator";
+  readonly status: "active" | "invited" | "suspended" | "removed";
+}
+
+/** Legacy prosumer row shape migrated into canonical members/memberships. */
+export interface LegacyProsumerRow {
+  readonly id: string;
+  readonly walletAddress?: string | null;
+  readonly cooperativeId?: string | null;
+  readonly displayName?: string | null;
+}
+
+export type MemberMigrationConflictCode =
+  | "duplicate_wallet"
+  | "multiple_memberships"
+  | "missing_cooperative_reference"
+  | "missing_identity";
+
+export interface MemberMigrationConflict {
+  readonly code: MemberMigrationConflictCode;
+  readonly legacyRowIds: readonly string[];
+  readonly message: string;
+}
+
+export interface MemberMigrationResult {
+  readonly members: readonly CanonicalMember[];
+  readonly memberships: readonly CooperativeMembership[];
+  readonly conflicts: readonly MemberMigrationConflict[];
+}
+
+/** Normalize a wallet address for identity comparison. */
+export function normalizeWalletAddress(address: string): string {
+  return address.trim().toLowerCase();
+}
+
+/**
+ * Migrate legacy prosumer rows into canonical members and cooperative
+ * memberships. Conflicts are reported explicitly rather than silently
+ * resolved, so operators can review them before cutover.
+ */
+export function migrateLegacyProsumers(
+  rows: readonly LegacyProsumerRow[],
+): MemberMigrationResult {
+  const membersByIdentity = new Map<string, CanonicalMember>();
+  const memberships: CooperativeMembership[] = [];
+  const conflicts: MemberMigrationConflict[] = [];
+
+  const walletRows = new Map<string, string[]>();
+  const membershipRows = new Map<string, string[]>();
+
+  for (const row of rows) {
+    const wallet = row.walletAddress
+      ? normalizeWalletAddress(row.walletAddress)
+      : "";
+    if (!wallet) {
+      conflicts.push({
+        code: "missing_identity",
+        legacyRowIds: [row.id],
+        message: `Legacy prosumer "${row.id}" has no wallet identity.`,
+      });
+      continue;
+    }
+
+    const existing = walletRows.get(wallet) ?? [];
+    existing.push(row.id);
+    walletRows.set(wallet, existing);
+
+    if (!row.cooperativeId) {
+      conflicts.push({
+        code: "missing_cooperative_reference",
+        legacyRowIds: [row.id],
+        message: `Legacy prosumer "${row.id}" has no cooperative reference.`,
+      });
+      continue;
+    }
+
+    const memberId = `member:${wallet}`;
+    if (!membersByIdentity.has(memberId)) {
+      membersByIdentity.set(memberId, {
+        schemaVersion: MEMBER_IDENTITY_SCHEMA_VERSION,
+        memberId,
+        identities: [{ provider: "wallet", identifier: wallet }],
+        ...(row.displayName ? { displayName: row.displayName } : {}),
+      });
+    }
+
+    const membershipKey = `${memberId}::${row.cooperativeId}`;
+    const seen = membershipRows.get(membershipKey) ?? [];
+    seen.push(row.id);
+    membershipRows.set(membershipKey, seen);
+
+    memberships.push({
+      memberId,
+      cooperativeId: row.cooperativeId,
+      role: "member",
+      status: "active",
+    });
+  }
+
+  for (const [wallet, rowIds] of walletRows) {
+    if (rowIds.length > 1) {
+      conflicts.push({
+        code: "duplicate_wallet",
+        legacyRowIds: rowIds,
+        message: `Wallet "${wallet}" appears in multiple legacy prosumer rows.`,
+      });
+    }
+  }
+
+  for (const [key, rowIds] of membershipRows) {
+    if (rowIds.length > 1) {
+      const [memberId, cooperativeId] = key.split("::");
+      conflicts.push({
+        code: "multiple_memberships",
+        legacyRowIds: rowIds,
+        message: `Member "${memberId}" has duplicate membership rows for cooperative "${cooperativeId}".`,
+      });
+    }
+  }
+
+  return {
+    members: [...membersByIdentity.values()],
+    memberships,
+    conflicts,
+  };
+}
+
 export type OperatingModelId =
   | "individual"
   | "community"

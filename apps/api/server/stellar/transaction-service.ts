@@ -19,6 +19,11 @@ import {
   StellarConfigError,
   type StellarNetworkName,
 } from "./network-config"
+import {
+  callDependency,
+  DependencyDegradedError,
+  DependencyError,
+} from "../dependencies/resilience"
 
 export type TxFailureCode =
   | "WRITES_DISABLED"
@@ -94,6 +99,8 @@ export interface TransactionServiceOptions {
   readAttempts?: number
   /** Attempts for submitting the same signed envelope. */
   submitAttempts?: number
+  /** Maximum duration of one RPC operation in milliseconds. */
+  requestTimeoutMs?: number
   retryDelayMs?: number
   sleep?: (ms: number) => Promise<void>
   assemble?: (
@@ -145,28 +152,37 @@ export function createTransactionService(opts: TransactionServiceOptions) {
     maxPollAttempts = 90,
     readAttempts = 2,
     submitAttempts = 3,
+    requestTimeoutMs = 8_000,
     retryDelayMs = 2000,
     sleep = defaultSleep,
     assemble = (tx, sim) => StellarSdk.rpc.assembleTransaction(tx, sim).build(),
   } = opts
 
   async function readWithRetry<T>(label: string, fn: () => Promise<T>): Promise<T> {
-    let lastError: unknown
-    for (let attempt = 1; attempt <= readAttempts; attempt++) {
-      try {
-        return await fn()
-      } catch (err) {
-        lastError = err
-        console.warn(`[stellar-tx] ${label} failed (attempt ${attempt}/${readAttempts}): ${errorMessage(err)}`)
-        if (attempt < readAttempts) await sleep(retryDelayMs)
-      }
+    try {
+      return await callDependency("stellar-rpc", fn, {
+        idempotent: true,
+        maxAttempts: readAttempts,
+        timeoutMs: requestTimeoutMs,
+        sleep,
+        baseDelayMs: retryDelayMs,
+      })
+    } catch (err) {
+      console.warn(`[stellar-tx] ${label} failed: ${errorMessage(err)}`)
+      throw new StellarTransactionError({
+        code: "RPC_UNAVAILABLE",
+        message: `RPC ${label} failed: ${errorMessage(err)}`,
+        submitted: false,
+        retryable:
+          err instanceof DependencyError
+            ? err.retryable
+            : !(err instanceof DependencyDegradedError),
+        details:
+          err instanceof DependencyError
+            ? { dependency_kind: err.kind, http_status: err.status ?? null }
+            : undefined,
+      })
     }
-    throw new StellarTransactionError({
-      code: "RPC_UNAVAILABLE",
-      message: `RPC ${label} failed: ${errorMessage(lastError)}`,
-      submitted: false,
-      retryable: true,
-    })
   }
 
   async function pollForResult(hash: string): Promise<InvokeContractResult> {
@@ -174,8 +190,26 @@ export function createTransactionService(opts: TransactionServiceOptions) {
     for (let attempt = 1; attempt <= maxPollAttempts; attempt++) {
       let response: StellarSdk.rpc.Api.GetTransactionResponse | null = null
       try {
-        response = await server.getTransaction(hash)
+        response = await callDependency("stellar-rpc", () => server.getTransaction(hash), {
+          idempotent: true,
+          maxAttempts: 1,
+          timeoutMs: requestTimeoutMs,
+          sleep,
+        })
       } catch (err) {
+        if (
+          err instanceof DependencyDegradedError ||
+          (err instanceof DependencyError && !err.retryable)
+        ) {
+          throw new StellarTransactionError({
+            code: "TIMEOUT",
+            message: `Transaction ${hash} remains unconfirmed because RPC polling is unavailable`,
+            hash,
+            submitted: true,
+            retryable: false,
+            details: { last_poll_error: errorMessage(err) },
+          })
+        }
         // Transient RPC failure while polling: the tx may still land, keep polling.
         lastError = err
       }
@@ -252,7 +286,18 @@ export function createTransactionService(opts: TransactionServiceOptions) {
     const markSubmitted = async () => {
       if (notified || !req.onSubmitted) return
       notified = true
-      await req.onSubmitted(hash)
+      try {
+        await req.onSubmitted(hash)
+      } catch (err) {
+        throw new StellarTransactionError({
+          code: "RPC_UNAVAILABLE",
+          message: "Transaction may be submitted, but its reconciliation hash could not be persisted",
+          hash,
+          submitted: true,
+          retryable: false,
+          details: { persistence_error: errorMessage(err) },
+        })
+      }
     }
 
     let ambiguous = false
@@ -266,7 +311,9 @@ export function createTransactionService(opts: TransactionServiceOptions) {
         ambiguous = true
         console.warn(`[stellar-tx] ${label}:send ambiguous failure for ${hash}: ${errorMessage(err)}`)
         await markSubmitted()
-        if (attempt < submitAttempts) await sleep(retryDelayMs)
+        if (attempt < submitAttempts) {
+          await sleep(Math.min(8_000, retryDelayMs * 2 ** (attempt - 1)))
+        }
         continue
       }
 
@@ -277,7 +324,7 @@ export function createTransactionService(opts: TransactionServiceOptions) {
           return pollForResult(hash)
         case "TRY_AGAIN_LATER":
           if (attempt < submitAttempts) {
-            await sleep(retryDelayMs)
+            await sleep(Math.min(8_000, retryDelayMs * 2 ** (attempt - 1)))
             continue
           }
           if (ambiguous) return pollForResult(hash)
@@ -361,7 +408,10 @@ export function getTransactionService(): TransactionService {
 
   const network = report.network!
   const rpcUrl = report.rpcUrl ?? DEFAULT_RPC[network]
-  const server = new StellarSdk.rpc.Server(rpcUrl, { allowHttp: network === "LOCAL" })
+  const server = new StellarSdk.rpc.Server(rpcUrl, {
+    allowHttp: network === "LOCAL",
+    timeout: 8_000,
+  })
   const service = createTransactionService({ server, networkPassphrase: report.networkPassphrase! })
   cachedService = { fingerprint: report.fingerprint, service }
   return service

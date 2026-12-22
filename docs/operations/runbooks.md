@@ -4,6 +4,18 @@ This document covers the three incident classes operators encounter most: meter 
 
 **General rule:** no direct database edits that bypass the application's audit trail or chain reconciliation. If a fix cannot be applied through the API or approved operator tooling, it requires cooperative approval and must be logged in the incident record before execution.
 
+**Product model:** generation credits are assigned to cooperative members. This platform is not an external certificate marketplace and makes no I-REC/ESG certification claim. All member-facing language must reflect cooperative credit assignment, not certificate trading or certification.
+
+**Prerequisites (verify from a clean checkout):**
+
+```bash
+# Confirm the API is reachable and your operator token is valid
+curl -s "$API_URL/api/health" | jq .
+curl -s "$API_URL/api/me" -H "Authorization: Bearer $OPERATOR_JWT" | jq '{id, role}'
+```
+
+Expected: `status: ok` and a role of `operator` or `coop_admin`. Commands below assume `API_URL`, `OPERATOR_JWT`, `COOP_ADMIN_JWT`, and `METER_API_KEY` are exported in your shell.
+
 ---
 
 ## Incident class 1 — Meter feed stopped
@@ -61,7 +73,7 @@ Readings submitted out of order are stored with their declared `reading_date`. T
 If a meter is silent for more than 7 days:
 
 1. Notify the cooperative admin via the platform's notification system.
-2. If the gap will affect a certification period, notify the core team so the period can be held open pending the readings.
+2. If the gap will affect a credit allocation period, notify the core team so the period can be held open pending the readings.
 3. Mark the meter as `needs_review` in the platform (requires cooperative admin role):
    ```bash
    curl -X PATCH "$API_URL/api/meters/<METER_ID>" \
@@ -192,35 +204,35 @@ curl -X POST "$API_URL/api/admin/reconcile-reading" \
     "reading_id": "<READING_ID>",
     "corrected_kwh": 38.2,
     "dry_run": false,
-    "approval_ref": "<COOP_APPROVAL_ID>"
+    "approval_ref": "<COOP_APPROVAL_RECORD_ID>"
   }'
 ```
 
-If the certificates have **already been minted on chain**, on-chain data cannot be altered. The correct procedure is:
+If the certificates **have already been minted on chain**, the correction requires a compensating adjustment rather than an in-place edit:
 
-1. Burn the over-issued tokens on-chain (cooperative admin signs the burn transaction through the platform UI — there is no CLI shortcut for this).
-2. Mint new tokens with the corrected amount.
-3. Record both the burn and mint hashes in the incident log alongside the approval reference.
-
-**Prohibited:** editing the `kwh_injected` column directly in the database, adjusting on-chain balances without a matching platform event, or closing the dispute without documenting the resolution.
+1. Run the dry run above and record `delta_kwh` and `members_affected`.
+2. Obtain documented cooperative approval (approval record ID) before any on-chain action.
+3. Apply the compensating adjustment through the platform API, referencing the approval record. The platform issues a burn/adjustment transaction and records both the original and compensating hashes in the audit trail.
+4. Never edit `chain_status`, `stellar_tx_hash`, or allocation rows directly in the database — doing so breaks the audit trail and chain reconciliation.
 
 ### Escalation
 
-Corrections affecting more than one cooperative member's allocation require cooperative approval (majority vote if the cooperative's governance contract is active). Log the governance proposal ID in the incident record.
+- If the correction affects more than 5% of an issued allocation, or any member's credit balance would change materially, escalate to the cooperative admin and core team before applying.
+- If the on-chain adjustment fails, follow **Incident class 2 — Failed transaction** and record both hashes.
 
 ### Member communication
 
-Notify affected members via the platform's notification system. The message should state:
-
-- The corrected period
-- The original and corrected kWh amounts for their share
-- Whether their credit balance changed and by how much
-- The approval reference
-
-Do not share raw database IDs or transaction hashes in member-facing messages.
+Notify affected cooperative members that a reading correction is being applied to their credit allocation for the period, with the expected timing. Do not describe the adjustment as a certificate trade or certification action.
 
 ---
 
-## Staging rehearsal note
+## Validation and rehearsal
 
-Before this runbook is used in production, run through at least one complete scenario (recommended: Incident class 2, failed transaction) in the staging environment. Record any steps that differ from the above and update this document. The runbook version that ships to production must reflect the actual staging observations.
+Before relying on these runbooks in production, rehearse at least one scenario in staging and record observed gaps here:
+
+1. Pick a scenario (e.g. a stale meter or a disputed reading) in the staging environment.
+2. Run the detection and dry-run commands exactly as written above.
+3. Confirm expected outputs match the documented fields.
+4. Note any command, field, or step that differed and update this document.
+
+**Rehearsal log:** _(record date, scenario, operator, and any gaps found)_
