@@ -55,8 +55,10 @@ The 2 % tolerance is a single documented constant shared by the API and ingestio
 All timestamps are stored in UTC (`timestamptz`). When a reading arrives with an offset or a local wall-clock time:
 
 - `reading_timestamp` is normalised to UTC.
-- The **source offset** (e.g. `-05:00`) is retained in `readings.source_offset_minutes` (integer minutes east of UTC).
-- The **original source value** exactly as delivered is retained verbatim in `readings.source_timestamp_raw` (text).
+- The **source offset** (e.g. `-05:00`) is retained in
+  `readings.source_offset_minutes` (integer minutes east of UTC).
+- The **original source value** exactly as delivered is retained verbatim in
+  `readings.source_timestamp` (text).
 - `readings.source_timezone` (text, IANA name) is retained when the sender supplies it.
 
 The normalised UTC value is the only value used for interval, overlap, and certificate-period calculations. The raw value and offset exist solely for traceability and audit; they are never rewritten after insert.
@@ -65,8 +67,8 @@ The normalised UTC value is the only value used for interval, overlap, and certi
 
 - Each reading covers `[reading_timestamp, reading_timestamp + interval_minutes)` — a half-open interval. Adjacent readings that touch at a boundary (end of one equals start of the next) do **not** overlap.
 - Overlap is evaluated **per meter** (`meter_id`). Readings from different meters never conflict.
-- **Overlap policy: reject.** A reading whose interval overlaps an existing `pending` or `verified` reading for the same meter is rejected with reason `overlap` and the conflicting reading id is recorded in the rejection detail. There is no silent overwrite and no automatic merge.
-- **Duplicate delivery** (identical meter, identical normalised interval start, identical energy values) is treated as an idempotent replay: the existing row is returned and no new row is created. A duplicate with *different* values is rejected as `overlap` and must be submitted as a correction (see below).
+- **Overlap policy: quarantine.** A reading whose interval overlaps an accepted reading for the same meter is quarantined with reason `overlapping_interval` and the conflicting reading id is returned as `existing_id`. There is no silent overwrite and no automatic merge.
+- **Duplicate delivery** (same idempotency identity, same values and timestamp) is treated as an idempotent replay: the existing row is returned as `duplicate` and no new row is created. A duplicate identity with *different* values is reported as `conflict` and must be submitted as a correction (see below).
 - **Out-of-order arrival** is allowed as long as intervals do not overlap. Arrival order does not affect stored ordering; ordering is always by `reading_timestamp`.
 
 ### Daylight-saving transitions
@@ -77,9 +79,10 @@ The normalised UTC value is the only value used for interval, overlap, and certi
 
 ### Window bounds and quarantine
 
-- Readings older than the configured retention window (`READING_MAX_AGE_DAYS`, default 366 days) or more than the allowed clock skew in the future (`READING_MAX_FUTURE_MINUTES`, default 5 minutes) are **quarantined**: stored with `status = 'quarantined'` and a `rejection_reason`, and excluded from verification and minting.
-- Quarantined and rejected readings are visible to cooperative administrators in the admin readings view, together with `rejection_reason` and `rejection_detail`. Reasons are stable machine-readable codes: `future_timestamp`, `too_old`, `ambiguous_local_time`, `interval_not_allowed`, `overlap`, `negative_energy`, `self_consumption_exceeds_generation`, `capacity_exceeded`, `power_exceeds_capacity`, `precision_exceeded`, `unit_unknown`.
-- Administrators may re-submit a corrected reading; the original quarantined/rejected row is retained.
+- Readings more than the allowed clock skew in the future (`READING_MAX_FUTURE_MINUTES`, default 5 minutes) are **quarantined** with reason `timestamp_in_future` (stored as `out_of_window_future`). Historical readings are accepted; no lookback window is enforced in this version.
+- Bulk ingestion writes quarantined evidence to `reading_quarantine` in `partial` mode and excludes it from verification and minting. `all_or_nothing` mode aborts the whole batch with `422` and writes nothing.
+- Quarantined and rejected readings are visible to cooperative administrators, together with `reason_code` and `reason_detail`. Stable machine-readable codes include `timestamp_unparseable`, `out_of_window_future`, `interval_invalid`, `interval_too_short`, `interval_too_long`, `interval_overlap`, `negative_energy`, `precision_exceeded`, and `capacity_exceeded`.
+- Administrators may re-submit a corrected reading; the original quarantined evidence is retained.
 
 ### Corrections and auditable history
 
@@ -173,7 +176,14 @@ A single energy measurement from a meter or member. Readings are the input to ce
 | `interval_minutes` | integer | no | Duration this reading covers, in minutes (default 15) |
 | `reading_date` | date | yes | Calendar date of the reading (UTC) |
 | `reading_timestamp` | timestamptz | yes | Exact timestamp of the reading, normalised to UTC. At least one of `reading_date` or `reading_timestamp` must be provided |
-| `source_timestamp_raw` | text | yes | Original timestamp value exactly as delivered by the source, retained for traceability |
+| `interval_start` / `interval_end` | timestamptz | yes | Explicit half-open measurement interval bounds `[start, end)` in UTC |
+| `interval_minutes` | integer | no | Duration the reading covers, in minutes (default 15) |
+| `source_timestamp` | text | yes | Original timestamp value exactly as delivered by the source, retained for traceability |
+| `source_offset_minutes` | integer | yes | Source UTC offset in minutes east of UTC (e.g. `-300` for `-05:00`), retained for traceability |
+| `schema_version` | text | yes | Ingestion contract version (`v1` or `v2`) |
+| `source_event_id` | text | yes | Stable source event identity supplied by v2 integrations; used in idempotency identity |
+| `source_metadata` | jsonb | yes | Source metadata retained verbatim for audit |
+| `ingestion_idempotency_key` | text | yes | Unique per `(cooperative_id, ingestion_idempotency_key)`; committed atomically with the row |
 | `source_offset_minutes` | integer | yes | Source UTC offset in minutes east of UTC (e.g. `-300` for `-05:00`), retained for traceability |
 | `source_timezone` | text | yes | IANA timezone name supplied by the source, if any |
 | `source` | text | no | Origin of the reading: `api`, `mock`, `manual`, etc. |
@@ -187,6 +197,35 @@ A single energy measurement from a meter or member. Readings are the input to ce
 **Status transitions:** `pending` → `verified` (admin or automated verification) → used in certificate generation. `pending` → `rejected` (failed validation). `pending` → `quarantined` (out-of-window timestamp; visible to administrators). `pending` or `verified` → `superseded` (a correction was submitted). Verified readings cannot revert to pending. `rejected`, `quarantined`, and `superseded` readings are never minted.
 
 **Units:** `kwh_generated` and `kwh_self_consumed` are both in kWh, canonicalised to 6 decimal places. The API validation cap is 1000 kWh per reading (per `createReadingSchema`), further bounded by meter capacity with a 2 % tolerance. `power_watts` is watts, not kWh. See *Energy units* for precision and tolerance rules.
+
+---
+
+### `reading_quarantine`
+
+Retains semantically rejected bulk-ingestion samples as audit evidence. Never
+used as accepted evidence for allocation or minting.
+
+| Column | Type | Nullable | Description |
+|--------|------|----------|-------------|
+| `id` | uuid | no | Primary key |
+| `cooperative_id` | uuid | no | Tenant scope; foreign key to `cooperatives.id` |
+| `member_id` | uuid | yes | Owning member when resolved; nullable because a meter may be unbound |
+| `meter_id` | uuid | yes | Meter the sample targeted; foreign key to `meters.id` |
+| `reason_code` | text | no | Stable machine-readable reason (see *Window bounds and quarantine*) |
+| `reason_detail` | text | yes | Human-readable explanation for administrators |
+| `schema_version` | text | yes | Ingestion contract version of the rejected sample |
+| `source_event_id` | text | yes | Stable source identity from the rejected sample |
+| `ingestion_idempotency_key` | text | yes | Present when quarantine evidence is tied to a key (normally null for validation failures) |
+| `payload` | jsonb | yes | Original submitted sample, retained verbatim |
+| `status` | text | no | `quarantined`, `resolved`, or `discarded` |
+| `received_at` | timestamptz | no | When the sample was received (UTC) |
+
+**Tenant ownership:** `cooperative_id`. Quarantine rows are scoped to the
+cooperative and visible only to authorised cooperative administrators.
+
+**Status transitions:** `quarantined` → `resolved` (corrected/replayed) or
+`discarded` (explicit administrator decision). Evidence is never deleted by
+ingestion.
 
 ---
 
@@ -244,12 +283,12 @@ sold → retired        (tokens burned / retired after assignment)
 
 ## Migration, rollout, and recovery notes (timestamp and precision integrity)
 
-These notes accompany the migration that adds `source_timestamp_raw`, `source_offset_minutes`, `source_timezone`, `rejection_reason`, `rejection_detail`, and `superseded_by` to `readings`, and extends the `readings.status` enum with `quarantined` and `superseded`.
+These notes accompany the migration that adds `source_timestamp`, `source_offset_minutes`, `source_timezone`, `rejection_reason`, `rejection_detail`, and `superseded_by` to `readings`, and extends the `readings.status` enum with `quarantined` and `superseded`.
 
 **Migration (additive, no data loss):**
 
 1. Add the new nullable columns and extend the status enum. Existing rows keep `NULL` in the new columns and their current status.
-2. Backfill `source_timestamp_raw` from `reading_timestamp` and leave `source_offset_minutes` `NULL` for pre-migration rows (the original offset was not captured). These rows are marked as legacy provenance and are not re-validated.
+2. Backfill `source_timestamp` from `reading_timestamp` and leave `source_offset_minutes` `NULL` for pre-migration rows (the original offset was not captured). These rows are marked as legacy provenance and are not re-validated.
 3. Do **not** rewrite existing `kwh_*` values. Existing rows may contain more than 6 decimal places; they remain readable and are excluded from the precision check, which applies only to newly ingested readings.
 4. Existing overlapping readings are **not** deleted or merged. They are left as-is; the overlap check applies only to new inserts. Administrators can review historical overlaps via the admin readings view.
 
@@ -264,3 +303,39 @@ These notes accompany the migration that adds `source_timestamp_raw`, `source_of
 - Quarantined and rejected rows are retained and can be re-submitted as corrected readings; the original row is preserved and linked via `superseded_by`.
 - If the migration must be rolled back, drop the new columns and revert the status enum values. No existing data is lost because the migration is additive and no rows are rewritten.
 - Replay of a previously delivered reading is idempotent: re-submitting an identical reading returns the existing row rather than creating a duplicate.
+
+---
+
+## Migration, rollout, and recovery notes (bulk ingestion outcomes, issue #173)
+
+Migration file: `apps/api/db/migrations/20261222_reading_ingestion_outcomes.sql`.
+
+**Migration (additive):**
+
+1. `reading_quarantine` gains `meter_id`, `schema_version`, `source_event_id`,
+   and `payload`, plus lookup indexes. `member_id` becomes nullable so evidence
+   can be retained when a meter has no bound member.
+2. `readings_ingestion_idempotency_key_idx` uniquely scopes
+   `(cooperative_id, ingestion_idempotency_key)` where the key is non-null.
+   The reading row and its idempotency record are the same insert, so accepted
+   items are committed atomically.
+3. Existing readings/quarantine rows are unchanged; all new columns are
+   nullable and no historical values are rewritten.
+
+**Rollout:**
+
+1. Apply the migration before deploying the updated ingestion route.
+2. Deploy the route. `v1` callers remain compatible; `acceptance_mode` defaults
+   to `partial`. Callers needing atomic blocks opt into `all_or_nothing`.
+3. Monitor per-item outcomes (`created`, `duplicate`, `conflict`,
+   `quarantined`, `rejected`) and quarantine volume.
+
+**Recovery:**
+
+1. For `all_or_nothing` `422` responses, nothing was written; correct the
+   reported samples and resubmit.
+2. For `partial` batches, created/duplicate outcomes are safe to replay;
+   conflicts require the correction workflow and must not be overwritten.
+3. To roll back, deploy the previous application build and drop the new
+   quarantine columns/indexes. Do not delete quarantine rows. Restoring
+   `member_id not null` requires resolving any memberless quarantine rows first.

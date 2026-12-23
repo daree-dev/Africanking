@@ -533,11 +533,13 @@ describe("POST /api/meters/readings — timestamp integrity (issue #174)", () =>
     const json = await res.json()
     expect(json.outcomes[0].status).toBe("created")
 
-    const insertCall = mockFrom.mock.results.find(
-      (r) => r.value && typeof r.value.insert === "function"
+    const insertCalls = mockFrom.mock.results.flatMap((r) =>
+      r.value && typeof r.value.insert === "function" && r.value.insert.mock?.calls?.length
+        ? r.value.insert.mock.calls
+        : []
     )
-    expect(insertCall).toBeDefined()
-    const inserted = insertCall!.value.insert.mock.calls[0][0]
+    expect(insertCalls.length).toBeGreaterThan(0)
+    const inserted = insertCalls[0][0]
     expect(inserted.reading_timestamp).toBe("2025-01-01T12:00:00.000Z")
     expect(inserted.source_timestamp).toBe("2025-01-01T14:00:00+02:00")
     expect(inserted.source_offset_minutes).toBe(120)

@@ -116,3 +116,11 @@ Legacy fields and tables must be marked with an owner and explicit removal or de
 - Preserve existing data. Migrations must be forward-only and safe to apply to populated databases.
 - For changes that require a rollout (e.g. adding a required column, backfilling data, or removing a legacy field), document the rollout order and any recovery steps in the PR.
 - Never drop or rename a column in the same release that stops writing to it; deprecate first, then remove once the conditions above are met.
+
+### Bulk reading ingestion outcomes (issue #173)
+
+- **Migration file:** `apps/api/db/migrations/20261222_reading_ingestion_outcomes.sql`.
+- **Changes:** additive `reading_quarantine` columns (`meter_id`, `schema_version`, `source_event_id`, `payload`), nullable `member_id` for memberless meters, lookup indexes, and the partial unique index `readings_ingestion_idempotency_key_idx` on `(cooperative_id, ingestion_idempotency_key)`.
+- **Rollout order:** apply migration first, then deploy the ingestion route. `v1` request compatibility is preserved and `acceptance_mode` defaults to `partial`.
+- **Recovery:** `all_or_nothing` failures (`422`) write nothing; `partial` replays are idempotent; conflicts require the correction workflow; quarantine rows are never deleted. Roll back by dropping the newly added columns/indexes and restoring the previous app build; restoring `member_id not null` requires clearing memberless quarantine rows first.
+- **Reference:** `docs/measurement/bulk-reading-semantics.md`.

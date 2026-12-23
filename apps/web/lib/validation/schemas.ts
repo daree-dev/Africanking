@@ -190,7 +190,7 @@ const meterIngestionVersion = z.enum(SUPPORTED_METER_INGESTION_VERSIONS, {
 })
 
 /** V1 reading — original fields, backward-compatible */
-const meterReadingV1 = z.object({
+const meterReadingV1Base = z.object({
   kwh_injected: energyKwh.optional(),
   kwh_generated: energyKwh.optional(),
   /**
@@ -211,7 +211,18 @@ const meterReadingV1 = z.object({
   power_watts: z.number().finite().nonnegative({ message: "power_watts must be nonnegative" }).optional(),
   interval_minutes: intervalMinutes.optional(),
   kwh_self_consumed: energyKwh.optional(),
-}).superRefine((d, ctx) => {
+})
+
+function validateMeterReading(
+  d: {
+    kwh_injected?: number
+    kwh_generated?: number
+    kwh_self_consumed?: number
+    interval_minutes?: number
+    reading_timestamp?: string
+  },
+  ctx: z.RefinementCtx,
+) {
   if (d.kwh_injected == null && d.kwh_generated == null) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, message: "kwh_injected or kwh_generated required" })
   }
@@ -252,19 +263,21 @@ const meterReadingV1 = z.object({
 const meterReadingV1 = meterReadingV1Base.superRefine(validateMeterReading)
 
 /** V2 reading — adds stable source identity for idempotency */
-const meterReadingV2 = meterReadingV1Base.extend({
-  /**
-   * Stable event ID emitted by the device or HES/MDM.
-   * Used as the idempotency key alongside meter_id + interval.
-   * Required for v2.
-   */
-  source_event_id: z.string().min(1).max(200),
-  /**
-   * Freeform source metadata (device firmware, protocol version, etc.).
-   * Stored verbatim for audit; not used in business logic.
-   */
-  source_metadata: z.record(z.unknown()).optional(),
-}).superRefine(validateMeterReading)
+const meterReadingV2 = meterReadingV1Base
+  .extend({
+    /**
+     * Stable event ID emitted by the device or HES/MDM.
+     * Used as the idempotency key alongside meter_id + interval.
+     * Required for v2.
+     */
+    source_event_id: z.string().min(1).max(200),
+    /**
+     * Freeform source metadata (device firmware, protocol version, etc.).
+     * Stored verbatim for audit; not used in business logic.
+     */
+    source_metadata: z.record(z.unknown()).optional(),
+  })
+  .superRefine(validateMeterReading)
 
 // Re-exported bounds for callers that need to surface them in errors/UI.
 export const READING_INTERVAL_BOUNDS = {

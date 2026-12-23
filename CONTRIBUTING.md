@@ -96,6 +96,18 @@ npm run test --workspace apps/api
 
 Expected outcome: the API test suite passes, including authorization and tenant-isolation coverage where applicable.
 
+For bulk meter-reading ingestion changes, also run the focused contract tests:
+
+```bash
+cd apps/api
+npx vitest run __tests__/api/meters-readings.test.ts __tests__/api/meters-readings-batch.test.ts
+```
+
+Contract and migration notes for that endpoint live in
+`docs/measurement/bulk-reading-semantics.md`; update
+`docs/measurement/timestamp-integrity.md` and `docs/data-dictionary.md` with
+any field, validation, migration, rollout, or recovery changes.
+
 ### Contracts
 
 ```bash

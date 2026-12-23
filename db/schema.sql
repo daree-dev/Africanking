@@ -250,7 +250,8 @@ create index if not exists readings_member_interval_idx
 create table if not exists reading_quarantine (
   id uuid primary key default gen_random_uuid(),
   cooperative_id uuid not null references cooperatives(id) on delete cascade,
-  member_id uuid not null references members(id) on delete restrict,
+  member_id uuid references members(id) on delete restrict,
+  meter_id uuid references meters(id) on delete set null,
   kwh numeric(18, 6),
   read_at timestamptz,
   source_timestamp text,
@@ -262,6 +263,9 @@ create table if not exists reading_quarantine (
   source_value numeric(24, 9),
   ingestion_source text,
   ingestion_idempotency_key text,
+  schema_version text,
+  source_event_id text,
+  payload jsonb,
   reason_code text not null check (reason_code in (
     'out_of_window_future',
     'out_of_window_past',
@@ -291,11 +295,16 @@ create index if not exists reading_quarantine_cooperative_id_idx
   on reading_quarantine(cooperative_id);
 create index if not exists reading_quarantine_member_id_idx
   on reading_quarantine(member_id);
+create index if not exists reading_quarantine_meter_id_idx
+  on reading_quarantine(meter_id);
 create index if not exists reading_quarantine_status_idx
   on reading_quarantine(cooperative_id, status);
 create index if not exists reading_quarantine_idempotency_idx
   on reading_quarantine(cooperative_id, ingestion_idempotency_key)
   where ingestion_idempotency_key is not null;
+create index if not exists reading_quarantine_source_event_id_idx
+  on reading_quarantine(cooperative_id, source_event_id)
+  where source_event_id is not null;
 
 -- ---------------------------------------------------------------------------
 -- Corrections: auditable history rather than silent rewrites
